@@ -65,6 +65,17 @@ func TestSubpackageDependencyDAG(t *testing.T) {
 			"pkg/simulator/framework":   true,
 			"pkg/utils/backoff":         true,
 		},
+		"upcoming": {
+			"pkg/clusterstate/observer":                 true,
+			"pkg/clusterstate/scaleup":                  true,
+			"pkg/clusterstate/health":                   true,
+			"pkg/cloudprovider":                         true,
+			"pkg/processors/nodegroups/asyncnodegroups": true,
+			"pkg/simulator":                             true,
+			"pkg/simulator/clustersnapshot":             true,
+			"pkg/simulator/framework":                   true,
+			"pkg/utils/annotations":                     true,
+		},
 	}
 
 	entries, err := os.ReadDir(".")

@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleup"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/sizecheck"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/upcoming"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown"
 	"sigs.k8s.io/cluster-autoscaler/pkg/metrics"
@@ -96,6 +97,7 @@ type ClusterStateRegistry struct {
 	observer                   *observer.ClusterObserver
 	scaleUpTracker             *scaleup.Tracker
 	healthEvaluator            *health.Evaluator
+	upcomingInjector           *upcoming.Injector
 	cloudProvider              cloudprovider.CloudProvider
 	sizeChecker                *sizecheck.Checker
 	candidatesForScaleDown     map[string][]string
@@ -212,10 +214,17 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		TemplateNodeInfoRegistry: templateNodeInfoRegistry,
 	})
 
+	upcomingInjector := upcoming.NewInjector(upcoming.Config{
+		CloudProvider:   cloudProvider,
+		ScaleUpTracker:  scaleUpTracker,
+		HealthEvaluator: healthEvaluator,
+	}, upcoming.WithAsyncNodeGroupStateChecker(registryOpts.asyncNodeGroupStateChecker))
+
 	return &ClusterStateRegistry{
 		observer:                   clusterObserver,
 		scaleUpTracker:             scaleUpTracker,
 		healthEvaluator:            healthEvaluator,
+		upcomingInjector:           upcomingInjector,
 		cloudProvider:              cloudProvider,
 		sizeChecker:                sizeChecker,
 		candidatesForScaleDown:     make(map[string][]string),
@@ -635,67 +644,7 @@ func (csr *ClusterStateRegistry) GetIncorrectNodeGroupSize(nodeGroupName string)
 // The function may overestimate the number of nodes. The second return value contains the names of upcoming nodes
 // that are already registered in the cluster.
 func (csr *ClusterStateRegistry) GetUpcomingNodes(ctx context.Context) (upcomingCounts map[string]int, registeredNodeNames map[string][]string) {
-	logger := klog.FromContext(ctx)
-	csr.Lock()
-	defer csr.Unlock()
-
-	obs := csr.latestObservation()
-	upcomingCounts = map[string]int{}
-	registeredNodeNames = map[string][]string{}
-	for _, nodeGroup := range csr.cloudProvider.NodeGroups(ctx) {
-		id := nodeGroup.Id()
-		if csr.asyncNodeGroupStateChecker.IsUpcoming(nodeGroup) {
-			size, err := nodeGroup.TargetSize(ctx)
-			if size >= 0 || err != nil {
-				upcomingCounts[id] = size
-			}
-			continue
-		}
-		var readiness Readiness
-		var targetSize int
-		if obs != nil {
-			readiness = obs.PerNodeGroupReadiness[id]
-			targetSize = obs.TargetSizes[id]
-		}
-		newNodes := observer.CalculateUpcomingNodes(readiness, targetSize)
-		if newNodes <= 0 {
-			// Negative value is unlikely but theoretically possible.
-			continue
-		}
-		// Upcoming nodes are split into two categories:
-		//  - backed: nodes that are known to exist, i.e. registered with k8s but not started yet (NotStarted), or
-		//    instances that came up on the cloud provider side without errors but haven't registered yet (Unregistered).
-		//  - unbacked: the remaining delta between the target size and the existing nodes, not backed by any instance.
-		// Backed nodes are always counted as upcoming. They are real nodes that are expected to become ready soon, and
-		// they need to be counted regardless of in-memory state (scale-up requests and backoff are lost on restart).
-		// Otherwise, a CA restart during node startup would trigger a duplicate scale-up, and expose NotStarted nodes
-		// to scale-down.
-		backedNodes := min(len(readiness.NotStarted)+len(readiness.Unregistered), newNodes)
-		upcoming := backedNodes
-		// Don't count the unbacked delta for node groups that have no active scale-up request (the request was removed
-		// after instance creation failure or timeout) or are backed off. Otherwise, fake upcoming nodes injected into
-		// the cluster snapshot will make unschedulable pods appear schedulable, preventing ScaleUp from ever being
-		// called and considering alternative node groups.
-		if unbackedNodes := newNodes - backedNodes; unbackedNodes > 0 {
-			if !csr.scaleUpTracker.HasStarted(id) {
-				logger.V(4).Info("Skipping unbacked upcoming nodes for node group: no active scale-up request", "nodeCount", unbackedNodes, "backedNodeCount", backedNodes, "nodeGroupId", id)
-			} else if backoffStatus := csr.BackoffStatusForNodeGroup(ctx, nodeGroup, time.Now()); backoffStatus.IsBackedOff {
-				logger.V(4).Info("Skipping unbacked upcoming nodes for backed-off node group", "nodeCount", unbackedNodes, "backedNodeCount", backedNodes, "nodeGroupId", id, "errorMessage", backoffStatus.ErrorInfo.ErrorMessage)
-			} else {
-				upcoming = newNodes
-			}
-		}
-		if upcoming <= 0 {
-			continue
-		}
-		upcomingCounts[id] = upcoming
-		// newNodes should include instances that have registered with k8s but aren't ready yet, instances that came up on the cloud provider side
-		// but haven't registered with k8s yet, and instances that haven't even come up on the cloud provider side yet (but are reflected in the target
-		// size). The first category is categorized as NotStarted in readiness, the other two aren't registered with k8s, so they shouldn't be
-		// included.
-		registeredNodeNames[id] = readiness.NotStarted
-	}
-	return upcomingCounts, registeredNodeNames
+	return csr.upcomingInjector.UpcomingNodes(ctx, csr.latestObservation(), time.Now())
 }
 
 // getRunningNodeGroups returns running node groups, filters out upcoming ones.
