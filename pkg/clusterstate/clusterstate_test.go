@@ -2957,3 +2957,215 @@ func TestUpdateNodesContinuesWhenOneNodeGroupTargetSizeFails(t *testing.T) {
 	_, targetSize := clusterstate.GetAutoscaledNodesCount()
 	assert.Equal(t, 5, targetSize)
 }
+
+type countingNodeGroupForNodeProvider struct {
+	cloudprovider.CloudProvider
+	nodeGroupForNodeCalls map[string]int
+}
+
+func (p *countingNodeGroupForNodeProvider) NodeGroupForNode(ctx context.Context, node *apiv1.Node) (cloudprovider.NodeGroup, error) {
+	p.nodeGroupForNodeCalls[node.Name]++
+	return p.CloudProvider.NodeGroupForNode(ctx, node)
+}
+
+type stubNodeGroupConfigProcessor struct {
+	nodegroupconfig.NodeGroupConfigProcessor
+	startupTimes         map[string]time.Duration
+	startupTimeErrors    map[string]error
+	startupTimeCallsByNG map[string]int
+}
+
+func (p *stubNodeGroupConfigProcessor) GetMaxNodeStartupTime(ctx context.Context, nodeGroup cloudprovider.NodeGroup) (time.Duration, error) {
+	id := nodeGroup.Id()
+	if p.startupTimeCallsByNG != nil {
+		p.startupTimeCallsByNG[id]++
+	}
+	if err, ok := p.startupTimeErrors[id]; ok {
+		return 0, err
+	}
+	if d, ok := p.startupTimes[id]; ok {
+		return d, nil
+	}
+	return p.NodeGroupConfigProcessor.GetMaxNodeStartupTime(ctx, nodeGroup)
+}
+
+func TestMaxNodeStartupTimeDoesNotLeakAcrossNodes(t *testing.T) {
+	now := time.Now()
+
+	newUnreadyNode := func(name string, age time.Duration) *apiv1.Node {
+		n := BuildTestNode(name, 1000, 1000)
+		SetNodeReadyState(n, false, now.Add(-time.Minute))
+		n.CreationTimestamp = metav1.Time{Time: now.Add(-age)}
+		return n
+	}
+
+	testCases := []struct {
+		name              string
+		ng1StartupTime    time.Duration
+		node1Age          time.Duration
+		node2Name         string
+		node2Age          time.Duration
+		node2InNG2        bool
+		ng2StartupTimeErr error
+		node2LookupErr    bool
+		wantTotalNotStart []string
+		wantTotalUnready  []string
+		wantNG2NotStarted []string
+		wantNG2Unready    []string
+	}{
+		{
+			name:              "longer custom startup time does not leak to unmanaged node",
+			ng1StartupTime:    45 * time.Minute,
+			node1Age:          30 * time.Minute,
+			node2Name:         "unmanaged-1",
+			node2Age:          20 * time.Minute,
+			wantTotalNotStart: []string{"ng1-1"},
+			wantTotalUnready:  []string{"unmanaged-1"},
+		},
+		{
+			name:              "shorter custom startup time does not leak to unmanaged node",
+			ng1StartupTime:    5 * time.Minute,
+			node1Age:          10 * time.Minute,
+			node2Name:         "unmanaged-1",
+			node2Age:          10 * time.Minute,
+			wantTotalNotStart: []string{"unmanaged-1"},
+			wantTotalUnready:  []string{"ng1-1"},
+		},
+		{
+			name:              "custom startup time does not leak when GetMaxNodeStartupTime returns error",
+			ng1StartupTime:    45 * time.Minute,
+			node1Age:          30 * time.Minute,
+			node2Name:         "ng2-1",
+			node2Age:          20 * time.Minute,
+			node2InNG2:        true,
+			ng2StartupTimeErr: fmt.Errorf("failed to get node group options"),
+			wantTotalNotStart: []string{"ng1-1"},
+			wantTotalUnready:  []string{"ng2-1"},
+			wantNG2Unready:    []string{"ng2-1"},
+		},
+		{
+			name:              "custom startup time does not leak when NodeGroupForNode returns error",
+			ng1StartupTime:    45 * time.Minute,
+			node1Age:          30 * time.Minute,
+			node2Name:         "err-node",
+			node2Age:          20 * time.Minute,
+			node2LookupErr:    true,
+			wantTotalNotStart: []string{"ng1-1"},
+			wantTotalUnready:  []string{"err-node"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			node1 := newUnreadyNode("ng1-1", tc.node1Age)
+			node2 := newUnreadyNode(tc.node2Name, tc.node2Age)
+
+			builder := testprovider.NewTestCloudProviderBuilder().
+				WithHasInstance(func(string) (bool, error) { return true, nil })
+			if tc.node2LookupErr {
+				builder = builder.WithNodeProcessingError([]string{tc.node2Name})
+			}
+			provider := builder.Build()
+			provider.AddNodeGroup("ng1", 1, 10, 1)
+			provider.AddNode("ng1", node1)
+			if tc.node2InNG2 {
+				provider.AddNodeGroup("ng2", 1, 10, 1)
+				provider.AddNode("ng2", node2)
+			}
+
+			configProcessor := &stubNodeGroupConfigProcessor{
+				NodeGroupConfigProcessor: nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{
+					MaxNodeProvisionTime: 15 * time.Minute,
+					MaxNodeStartupTime:   MaxNodeStartupTime,
+				}),
+				startupTimes: map[string]time.Duration{
+					"ng1": tc.ng1StartupTime,
+				},
+				startupTimeErrors: map[string]error{},
+			}
+			if tc.ng2StartupTimeErr != nil {
+				configProcessor.startupTimeErrors["ng2"] = tc.ng2StartupTimeErr
+			}
+
+			fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+			csr := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), configProcessor, &emptyTemplateNodeInfoRegistry{})
+
+			err := csr.UpdateNodes(ctx, []*apiv1.Node{node1, node2}, now)
+			assert.NoError(t, err)
+
+			total := csr.GetClusterReadiness()
+			assert.ElementsMatch(t, tc.wantTotalNotStart, total.NotStarted)
+			assert.ElementsMatch(t, tc.wantTotalUnready, total.Unready)
+
+			if tc.node2InNG2 {
+				perNG := csr.GetPerNodeGroupReadiness()
+				assert.ElementsMatch(t, tc.wantNG2NotStarted, perNG["ng2"].NotStarted)
+				assert.ElementsMatch(t, tc.wantNG2Unready, perNG["ng2"].Unready)
+			}
+		})
+	}
+}
+
+func TestUpdateReadinessStatsDeduplicatesLookups(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	newUnreadyNode := func(name string, age time.Duration) *apiv1.Node {
+		n := BuildTestNode(name, 1000, 1000)
+		SetNodeReadyState(n, false, now.Add(-time.Minute))
+		n.CreationTimestamp = metav1.Time{Time: now.Add(-age)}
+		return n
+	}
+
+	ng1_1 := newUnreadyNode("ng1-1", 30*time.Minute)
+	ng1_2 := newUnreadyNode("ng1-2", 50*time.Minute)
+	ng2_1 := newUnreadyNode("ng2-1", 10*time.Minute)
+	unmanaged := newUnreadyNode("unmanaged-1", 10*time.Minute)
+
+	baseProvider := testprovider.NewTestCloudProviderBuilder().
+		WithHasInstance(func(string) (bool, error) { return true, nil }).
+		Build()
+	baseProvider.AddNodeGroup("ng1", 1, 10, 2)
+	baseProvider.AddNodeGroup("ng2", 1, 10, 1)
+	baseProvider.AddNode("ng1", ng1_1)
+	baseProvider.AddNode("ng1", ng1_2)
+	baseProvider.AddNode("ng2", ng2_1)
+
+	countingProvider := &countingNodeGroupForNodeProvider{
+		CloudProvider:         baseProvider,
+		nodeGroupForNodeCalls: map[string]int{},
+	}
+	configProcessor := &stubNodeGroupConfigProcessor{
+		NodeGroupConfigProcessor: nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{
+			MaxNodeProvisionTime: 15 * time.Minute,
+			MaxNodeStartupTime:   MaxNodeStartupTime,
+		}),
+		startupTimes: map[string]time.Duration{
+			"ng1": 45 * time.Minute,
+			"ng2": 5 * time.Minute,
+		},
+		startupTimeCallsByNG: map[string]int{},
+	}
+
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	csr := NewClusterStateRegistry(countingProvider, fakeLogRecorder, newBackoff(), configProcessor, &emptyTemplateNodeInfoRegistry{})
+
+	err := csr.UpdateNodes(ctx, []*apiv1.Node{ng1_1, ng1_2, ng2_1, unmanaged}, now)
+	assert.NoError(t, err)
+
+	assert.Equal(t, map[string]int{
+		"ng1-1":       1,
+		"ng1-2":       1,
+		"ng2-1":       1,
+		"unmanaged-1": 1,
+	}, countingProvider.nodeGroupForNodeCalls)
+	assert.Equal(t, map[string]int{
+		"ng1": 2,
+		"ng2": 1,
+	}, configProcessor.startupTimeCallsByNG)
+
+	total := csr.GetClusterReadiness()
+	assert.ElementsMatch(t, []string{"ng1-1", "unmanaged-1"}, total.NotStarted)
+	assert.ElementsMatch(t, []string{"ng1-2", "ng2-1"}, total.Unready)
+}

@@ -774,15 +774,7 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 	logger := klog.FromContext(ctx)
 	perNodeGroup := make(map[string]Readiness)
 	total := Readiness{Time: currentTime}
-	maxNodeStartupTime := MaxNodeStartupTime
-	update := func(current Readiness, node *apiv1.Node, nr kube_util.NodeReadiness) Readiness {
-		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, node)
-		if errNg == nil && nodeGroup != nil {
-			if startupTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeStartupTime(ctx, nodeGroup); err == nil {
-				maxNodeStartupTime = startupTime
-			}
-		}
-		logger.V(5).Info("Node: using maxNodeStartupTime", "nodeName", node.Name, "maxNodeStartupTime", maxNodeStartupTime)
+	update := func(current Readiness, node *apiv1.Node, nr kube_util.NodeReadiness, maxNodeStartupTime time.Duration) Readiness {
 		current.Registered = append(current.Registered, node.Name)
 		if _, isDeleted := csr.deletedNodes[node.Name]; isDeleted {
 			current.Deleted = append(current.Deleted, node.Name)
@@ -804,6 +796,13 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 	for _, node := range csr.nodes {
 		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, node)
 		nr, errReady := kube_util.GetNodeReadiness(node)
+		maxNodeStartupTime := MaxNodeStartupTime
+		if errNg == nil && nodeGroup != nil {
+			if startupTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeStartupTime(ctx, nodeGroup); err == nil {
+				maxNodeStartupTime = startupTime
+			}
+		}
+		logger.V(5).Info("Node: using maxNodeStartupTime", "nodeName", node.Name, "maxNodeStartupTime", maxNodeStartupTime)
 
 		// Node is most likely not autoscaled, however check the errors.
 		if nodeGroup == nil {
@@ -814,9 +813,9 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 				logger.Info("Failed to get readiness info for node", "nodeName", node.Name, "err", errReady)
 			}
 		} else {
-			perNodeGroup[nodeGroup.Id()] = update(perNodeGroup[nodeGroup.Id()], node, nr)
+			perNodeGroup[nodeGroup.Id()] = update(perNodeGroup[nodeGroup.Id()], node, nr, maxNodeStartupTime)
 		}
-		total = update(total, node, nr)
+		total = update(total, node, nr, maxNodeStartupTime)
 	}
 
 	for _, unregistered := range csr.unregisteredNodes {
