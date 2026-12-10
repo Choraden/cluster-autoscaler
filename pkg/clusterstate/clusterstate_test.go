@@ -19,6 +19,7 @@ package clusterstate
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -3168,4 +3169,204 @@ func TestUpdateReadinessStatsDeduplicatesLookups(t *testing.T) {
 	total := csr.GetClusterReadiness()
 	assert.ElementsMatch(t, []string{"ng1-1", "unmanaged-1"}, total.NotStarted)
 	assert.ElementsMatch(t, []string{"ng1-2", "ng2-1"}, total.Unready)
+}
+
+type stubNodeInstancesCache struct {
+	mu               sync.Mutex
+	instances        map[string][]cloudprovider.Instance
+	getErr           error
+	getCalls         int
+	invalidatedNGIDs []string
+	refreshCalls     int
+	startCalls       int
+	startInterrupt   chan struct{}
+}
+
+func (s *stubNodeInstancesCache) GetCloudProviderNodeInstances(_ context.Context) (map[string][]cloudprovider.Instance, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.getCalls++
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return s.instances, nil
+}
+
+func (s *stubNodeInstancesCache) InvalidateCacheEntry(_ context.Context, nodeGroup cloudprovider.NodeGroup) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidatedNGIDs = append(s.invalidatedNGIDs, nodeGroup.Id())
+}
+
+func (s *stubNodeInstancesCache) Refresh(_ context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refreshCalls++
+}
+
+func (s *stubNodeInstancesCache) Start(interrupt chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startCalls++
+	s.startInterrupt = interrupt
+}
+
+func TestWithNodeInstancesCache(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	ng1Node := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1Node, true, now.Add(-time.Minute))
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 1, 10, 2)
+	provider.AddNode("ng1", ng1Node)
+
+	stub := &stubNodeInstancesCache{
+		instances: map[string][]cloudprovider.Instance{
+			"ng1": {
+				{Id: ng1Node.Name},
+				{Id: "ng1-unregistered-from-stub"},
+			},
+		},
+	}
+
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	configProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{
+		MaxNodeProvisionTime: 15 * time.Minute,
+		MaxNodeStartupTime:   MaxNodeStartupTime,
+	})
+	csr := NewClusterStateRegistry(
+		provider,
+		fakeLogRecorder,
+		newBackoff(),
+		configProcessor,
+		&emptyTemplateNodeInfoRegistry{},
+		WithNodeInstancesCache(stub),
+	)
+
+	csr.Start()
+	assert.Equal(t, 1, stub.startCalls)
+	assert.NotNil(t, stub.startInterrupt)
+
+	// First UpdateNodes populates acceptableRanges and reads instances from the stub cache.
+	err := csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, stub.getCalls)
+
+	unregistered := csr.GetUnregisteredNodes()
+	assert.Len(t, unregistered, 1)
+	assert.Equal(t, "ng1-unregistered-from-stub", unregistered[0].Node.Name)
+
+	// Register a scale-up so the next UpdateNodes invalidates the scaling-up node group's cache entry.
+	ng1 := provider.GetNodeGroup("ng1")
+	csr.RegisterScaleUp(ctx, ng1, 1, now)
+	err = csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now.Add(time.Second))
+	assert.NoError(t, err)
+	assert.Equal(t, 2, stub.getCalls)
+	assert.Equal(t, []string{"ng1"}, stub.invalidatedNGIDs)
+
+	// Explicit cache invalidation and refresh delegate to the injected cache.
+	csr.InvalidateNodeInstancesCacheEntry(ctx, ng1)
+	assert.Equal(t, []string{"ng1", "ng1"}, stub.invalidatedNGIDs)
+
+	csr.RefreshCloudProviderNodeInstancesCache()
+	assert.Equal(t, 1, stub.refreshCalls)
+
+	csr.Stop()
+	select {
+	case <-stub.startInterrupt:
+	default:
+		t.Fatal("expected interrupt channel passed to Start to be closed after Stop")
+	}
+}
+
+func TestWithNodeInstancesCacheNilFallback(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	ng1Node := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1Node, true, now.Add(-time.Minute))
+	ng1Unregistered := BuildTestNode("ng1-unregistered", 1000, 1000)
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 1, 10, 2)
+	provider.AddNode("ng1", ng1Node)
+	provider.AddNode("ng1", ng1Unregistered)
+
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	configProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{
+		MaxNodeProvisionTime: 15 * time.Minute,
+		MaxNodeStartupTime:   MaxNodeStartupTime,
+	})
+	csr := NewClusterStateRegistry(
+		provider,
+		fakeLogRecorder,
+		newBackoff(),
+		configProcessor,
+		&emptyTemplateNodeInfoRegistry{},
+		WithNodeInstancesCache(nil),
+	)
+
+	assert.IsType(t, &utils.CloudProviderNodeInstancesCache{}, csr.cloudProviderNodeInstancesCache)
+
+	err := csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now)
+	assert.NoError(t, err)
+	unregistered := csr.GetUnregisteredNodes()
+	assert.Len(t, unregistered, 1)
+	assert.Equal(t, ng1Unregistered.Name, unregistered[0].Node.Name)
+
+	csr.InvalidateNodeInstancesCacheEntry(ctx, provider.GetNodeGroup("ng1"))
+	csr.RefreshCloudProviderNodeInstancesCache()
+	csr.Stop()
+}
+
+func TestClusterStateRegistryStopIdempotent(t *testing.T) {
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	configProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{
+		MaxNodeProvisionTime: 15 * time.Minute,
+		MaxNodeStartupTime:   MaxNodeStartupTime,
+	})
+
+	stub := &stubNodeInstancesCache{}
+	csr := NewClusterStateRegistry(
+		provider,
+		fakeLogRecorder,
+		newBackoff(),
+		configProcessor,
+		&emptyTemplateNodeInfoRegistry{},
+		WithNodeInstancesCache(stub),
+	)
+
+	csr.Start()
+	assert.NotNil(t, stub.startInterrupt)
+
+	// Verify channel is still open before Stop.
+	select {
+	case <-stub.startInterrupt:
+		t.Fatal("expected interrupt channel to be open before Stop")
+	default:
+	}
+
+	// Calling Stop multiple times sequentially and concurrently must not panic.
+	assert.NotPanics(t, func() {
+		csr.Stop()
+		csr.Stop()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				csr.Stop()
+			}()
+		}
+		wg.Wait()
+	})
+
+	select {
+	case <-stub.startInterrupt:
+	default:
+		t.Fatal("expected interrupt channel to be closed after Stop")
+	}
 }
