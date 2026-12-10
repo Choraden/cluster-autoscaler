@@ -29,8 +29,6 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
-	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
-	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleup"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -218,60 +216,64 @@ func TestHasNodeGroupStartedScaleUp(t *testing.T) {
 }
 
 // TestRecalculateStateAfterNodeGroupSizeChanged checks that Recalculate updates state correctly after
-// some node group size changed. We verify that acceptable ranges are updated accordingly
-// and that the UpcomingNodes reflect the node group size change (important for recalculating state after
-// deleting scale-up nodes that failed to create).
+// some node group size changed. We verify that health, target size, status, and upcoming nodes reflect
+// the node group size change (important for recalculating state after deleting scale-up nodes that failed to create).
 func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 	ngName := "ng1"
 	testCases := []struct {
-		name                string
-		initialRange        acceptableRange
-		readiness           Readiness
-		newTarget           int
-		scaleUpRequest      *ScaleUpRequest
-		wantAcceptableRange acceptableRange
-		wantUpcoming        int
+		name             string
+		initialTarget    int
+		readyNodes       int
+		newTarget        int
+		scaleUpIncrease  int
+		wantHealthy      bool
+		wantAtTargetSize bool
+		wantUpcoming     int
 	}{
 		{
-			name:                "failed scale up by 3 nodes",
-			initialRange:        acceptableRange{minNodes: 1, currentTarget: 4},
-			readiness:           Readiness{Ready: make([]string, 1)},
-			newTarget:           1,
-			wantAcceptableRange: acceptableRange{minNodes: 1, currentTarget: 1},
-			wantUpcoming:        0,
+			name:             "failed scale up by 3 nodes",
+			initialTarget:    4,
+			readyNodes:       1,
+			newTarget:        1,
+			wantHealthy:      true,
+			wantAtTargetSize: true,
+			wantUpcoming:     0,
 		}, {
-			name:                "partially failed scale up",
-			initialRange:        acceptableRange{minNodes: 5, currentTarget: 7},
-			readiness:           Readiness{Ready: make([]string, 5)},
-			newTarget:           6,
-			wantAcceptableRange: acceptableRange{minNodes: 5, currentTarget: 6},
-			scaleUpRequest:      &ScaleUpRequest{Increase: 1},
-			wantUpcoming:        1,
+			name:             "partially failed scale up",
+			initialTarget:    7,
+			readyNodes:       5,
+			newTarget:        6,
+			scaleUpIncrease:  1,
+			wantHealthy:      true,
+			wantAtTargetSize: false,
+			wantUpcoming:     1,
 		}, {
-			name:                "scale up ongoing, no change",
-			initialRange:        acceptableRange{minNodes: 1, currentTarget: 4},
-			readiness:           Readiness{Ready: make([]string, 1)},
-			newTarget:           4,
-			wantAcceptableRange: acceptableRange{minNodes: 1, currentTarget: 4},
-			scaleUpRequest:      &ScaleUpRequest{Increase: 3},
-			wantUpcoming:        3,
+			name:             "scale up ongoing, no change",
+			initialTarget:    4,
+			readyNodes:       1,
+			newTarget:        4,
+			scaleUpIncrease:  3,
+			wantHealthy:      true,
+			wantAtTargetSize: false,
+			wantUpcoming:     3,
 		}, {
-			name:                "no scale up, no change",
-			initialRange:        acceptableRange{minNodes: 4, currentTarget: 4},
-			readiness:           Readiness{Ready: make([]string, 4)},
-			newTarget:           4,
-			wantAcceptableRange: acceptableRange{minNodes: 4, currentTarget: 4},
-			wantUpcoming:        0,
+			name:             "no scale up, no change",
+			initialTarget:    4,
+			readyNodes:       4,
+			newTarget:        4,
+			wantHealthy:      true,
+			wantAtTargetSize: true,
+			wantUpcoming:     0,
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
 			provider := testprovider.NewTestCloudProviderBuilder().Build()
-			provider.AddNodeGroup(ngName, 0, 1000, tc.initialRange.currentTarget)
+			provider.AddNodeGroup(ngName, 0, 1000, tc.initialTarget)
 
-			nodes := make([]*apiv1.Node, 0, len(tc.readiness.Ready))
-			for i := range tc.readiness.Ready {
+			nodes := make([]*apiv1.Node, 0, tc.readyNodes)
+			for i := 0; i < tc.readyNodes; i++ {
 				node := BuildTestNode(fmt.Sprintf("%s-node-%d", ngName, i), 1000, 1000)
 				SetNodeReadyState(node, true, now.Add(-time.Minute))
 				provider.AddNode(ngName, node)
@@ -283,18 +285,19 @@ func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 			err := clusterState.UpdateNodes(context.Background(), nodes, now)
 			assert.NoError(t, err)
 
-			clusterState.acceptableRanges = map[string]acceptableRange{ngName: tc.initialRange}
-			if tc.scaleUpRequest != nil {
-				clusterState.RegisterScaleUp(context.Background(), provider.GetNodeGroup(ngName), tc.scaleUpRequest.Increase, now)
+			if tc.scaleUpIncrease > 0 {
+				clusterState.RegisterScaleUp(context.Background(), provider.GetNodeGroup(ngName), tc.scaleUpIncrease, now)
 			}
 			provider.GetNodeGroup(ngName).(*testprovider.TestNodeGroup).SetTargetSize(tc.newTarget)
 
 			clusterState.Recalculate(context.Background())
-			assert.Equal(t, tc.wantAcceptableRange, clusterState.acceptableRanges[ngName])
+			assert.Equal(t, tc.wantHealthy, clusterState.IsNodeGroupHealthy(context.Background(), ngName))
+			assert.Equal(t, tc.wantAtTargetSize, clusterState.IsNodeGroupAtTargetSize(ngName))
+			status := clusterState.GetStatus(context.Background(), now)
+			require.Len(t, status.NodeGroups, 1)
+			assert.Equal(t, tc.newTarget, status.NodeGroups[0].Health.CloudProviderTarget)
 			upcomingCounts, _ := clusterState.GetUpcomingNodes(context.Background())
-			if upcoming, found := upcomingCounts[ngName]; found {
-				assert.Equal(t, tc.wantUpcoming, upcoming, "Unexpected upcoming nodes count, want: %d got: %d", tc.wantUpcoming, upcomingCounts[ngName])
-			}
+			assert.Equal(t, tc.wantUpcoming, upcomingCounts[ngName], "Unexpected upcoming nodes count, want: %d got: %d", tc.wantUpcoming, upcomingCounts[ngName])
 		})
 	}
 }
@@ -768,7 +771,7 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	assert.Equal(t, []string{"ng1-3"}, clusterstate.GetClusterReadiness().LongUnregistered)
 	assert.True(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 
-	upcoming, ok := clusterstate.getUpcomingNodesInNodeGroup(context.Background(), "ng1")
+	upcoming, ok := clusterstate.latestObservation().UpcomingNodeCount("ng1")
 	assert.True(t, ok)
 	assert.Equal(t, -1, upcoming)
 	assert.False(t, clusterstate.IsNodeGroupScalingUp(context.Background(), "ng1"))
@@ -1321,7 +1324,7 @@ func TestScaleUpBackoff(t *testing.T) {
 			ErrorClass:   cloudprovider.OtherErrorClass,
 			ErrorCode:    "timeout",
 			ErrorMessage: "Scale-up timed out for node group ng1 after 3m0s",
-		}}, clusterstate.backoff.BackoffStatus(ng1, nil, now))
+		}}, clusterstate.BackoffStatusForNodeGroup(context.Background(), ng1, now))
 
 	// Backoff should expire after timeout
 	now = now.Add(5 * time.Minute /*InitialNodeGroupBackoffDuration*/).Add(time.Second)
@@ -1393,7 +1396,7 @@ func TestScaleUpBackoff(t *testing.T) {
 			ErrorClass:   cloudprovider.OtherErrorClass,
 			ErrorCode:    "timeout",
 			ErrorMessage: "Scale-up timed out for node group ng1 after 2m1s",
-		}}, clusterstate.backoff.BackoffStatus(ng1, nil, now))
+		}}, clusterstate.BackoffStatusForNodeGroup(context.Background(), ng1, now))
 }
 
 func TestGetClusterSize(t *testing.T) {
@@ -1553,131 +1556,6 @@ func TestScaleUpFailures(t *testing.T) {
 func newBackoff() backoff.Backoff {
 	return backoff.NewIdBasedExponentialBackoff(5*time.Minute, /*InitialNodeGroupBackoffDuration*/
 		30*time.Minute /*MaxNodeGroupBackoffDuration*/, 3*time.Hour /*NodeGroupBackoffResetTimeout*/)
-}
-
-func TestUpdateAcceptableRanges(t *testing.T) {
-	testCases := []struct {
-		name string
-
-		targetSizes     map[string]int
-		readiness       map[string]Readiness
-		scaleUpRequests map[string]*ScaleUpRequest
-
-		wantAcceptableRanges map[string]acceptableRange
-	}{
-		{
-			name: "No scale-ups",
-			targetSizes: map[string]int{
-				"ng1": 10,
-				"ng2": 20,
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Ready: make([]string, 10)},
-				"ng2": {Ready: make([]string, 20)},
-			},
-			wantAcceptableRanges: map[string]acceptableRange{
-				"ng1": {minNodes: 10, currentTarget: 10},
-				"ng2": {minNodes: 20, currentTarget: 20},
-			},
-		},
-		{
-			name: "Ongoing scale-ups",
-			targetSizes: map[string]int{
-				"ng1": 10,
-				"ng2": 20,
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Ready: make([]string, 10)},
-				"ng2": {Ready: make([]string, 20)},
-			},
-			scaleUpRequests: map[string]*ScaleUpRequest{
-				"ng1": {Increase: 3},
-				"ng2": {Increase: 5},
-			},
-			wantAcceptableRanges: map[string]acceptableRange{
-				"ng1": {minNodes: 7, currentTarget: 10},
-				"ng2": {minNodes: 15, currentTarget: 20},
-			},
-		},
-		{
-			name: "Some short unregistered nodes",
-			targetSizes: map[string]int{
-				"ng1": 10,
-				"ng2": 20,
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Ready: make([]string, 8), Unregistered: make([]string, 2)},
-				"ng2": {Ready: make([]string, 17), Unregistered: make([]string, 3)},
-			},
-			wantAcceptableRanges: map[string]acceptableRange{
-				"ng1": {minNodes: 10, currentTarget: 10},
-				"ng2": {minNodes: 20, currentTarget: 20},
-			},
-		},
-		{
-			name: "Some long unregistered nodes",
-			targetSizes: map[string]int{
-				"ng1": 10,
-				"ng2": 20,
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Ready: make([]string, 8), LongUnregistered: make([]string, 2)},
-				"ng2": {Ready: make([]string, 17), LongUnregistered: make([]string, 3)},
-			},
-			wantAcceptableRanges: map[string]acceptableRange{
-				"ng1": {minNodes: 8, currentTarget: 10},
-				"ng2": {minNodes: 17, currentTarget: 20},
-			},
-		},
-		{
-			name: "Everything together",
-			targetSizes: map[string]int{
-				"ng1": 10,
-				"ng2": 20,
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Ready: make([]string, 8), Unregistered: make([]string, 1), LongUnregistered: make([]string, 2)},
-				"ng2": {Ready: make([]string, 17), Unregistered: make([]string, 3), LongUnregistered: make([]string, 4)},
-			},
-			scaleUpRequests: map[string]*ScaleUpRequest{
-				"ng1": {Increase: 3},
-				"ng2": {Increase: 5},
-			},
-			wantAcceptableRanges: map[string]acceptableRange{
-				"ng1": {minNodes: 5, currentTarget: 10},
-				"ng2": {minNodes: 11, currentTarget: 20},
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			provider := testprovider.NewTestCloudProviderBuilder().Build()
-			for nodeGroupName, targetSize := range tc.targetSizes {
-				provider.AddNodeGroup(nodeGroupName, 0, 1000, targetSize)
-			}
-
-			tracker := scaleup.NewTracker(scaleup.Config{
-				ProvisionTimeGetter: nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
-			})
-			for nodeGroupName, req := range tc.scaleUpRequests {
-				tracker.RegisterScaleUp(context.Background(), provider.GetNodeGroup(nodeGroupName), req.Increase, time.Now())
-			}
-			clusterState := &ClusterStateRegistry{
-				cloudProvider:              provider,
-				scaleUpTracker:             tracker,
-				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
-			}
-			obs := &observer.Observation{
-				RunningNodeGroups:     provider.NodeGroups(context.Background()),
-				TargetSizes:           tc.targetSizes,
-				PerNodeGroupReadiness: tc.readiness,
-			}
-
-			clusterState.updateAcceptableRanges(obs)
-			assert.Equal(t, tc.wantAcceptableRanges, clusterState.acceptableRanges)
-		})
-	}
 }
 
 func TestTruncateIfExceedMaxSize(t *testing.T) {
@@ -3034,7 +2912,7 @@ func TestWithNodeInstancesCache(t *testing.T) {
 	assert.Equal(t, 1, stub.startCalls)
 	assert.NotNil(t, stub.startInterrupt)
 
-	// First UpdateNodes populates acceptableRanges and reads instances from the stub cache.
+	// First UpdateNodes observes target sizes and reads instances from the stub cache.
 	err := csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now)
 	assert.NoError(t, err)
 	assert.Equal(t, 1, stub.getCalls)

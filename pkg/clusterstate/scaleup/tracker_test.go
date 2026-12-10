@@ -136,19 +136,11 @@ func TestRegisterScaleUp(t *testing.T) {
 	tracker.RegisterScaleUp(ctx, ng1, 100, now)
 	require.True(t, tracker.HasStarted("ng1"))
 	assert.Equal(t, 100, tracker.ActiveIncrease("ng1"))
-	assert.Equal(t, map[string]int{"ng1": 100}, tracker.ActiveIncreases())
 	req := tracker.requests["ng1"]
 	require.NotNil(t, req)
 	assert.Equal(t, now, req.Time)
 	assert.Equal(t, now.Add(provisionTime), req.ExpectedAddTime)
 	assert.Equal(t, now.Add(-provisionTime), req.IgnoreUnregisteredBefore)
-
-	// Mutating snapshot from ActiveIncreases must not affect tracker state.
-	snap := tracker.ActiveIncreases()
-	snap["ng1"] = 999
-	snap["ng2"] = 42
-	assert.Equal(t, 100, tracker.ActiveIncrease("ng1"))
-	assert.Equal(t, 0, tracker.ActiveIncrease("ng2"))
 
 	// Negative delta shrinks Increase without modifying Time, ExpectedAddTime, or IgnoreUnregisteredBefore.
 	tracker.RegisterScaleUp(ctx, ng1, -20, later)
@@ -168,7 +160,6 @@ func TestRegisterScaleUp(t *testing.T) {
 	tracker.RegisterScaleUp(ctx, ng1, -110, later)
 	assert.False(t, tracker.HasStarted("ng1"))
 	assert.Equal(t, 0, tracker.ActiveIncrease("ng1"))
-	assert.Empty(t, tracker.ActiveIncreases())
 
 	// Negative delta on absent request is a no-op.
 	tracker.RegisterScaleUp(ctx, ng1, -5, later)
@@ -847,7 +838,6 @@ func TestConcurrentScaleUpTimeFromNodesCallback(t *testing.T) {
 					assert.NoError(t, err)
 					_ = tracker.HasStarted("ng1")
 					_ = tracker.ActiveIncrease("ng1")
-					_ = tracker.ActiveIncreases()
 					_ = tracker.IsScalingUp(ctx, obs, "ng1")
 					_ = tracker.ScalingUpNodeGroups(ctx, obs)
 				}

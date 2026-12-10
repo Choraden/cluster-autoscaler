@@ -251,18 +251,6 @@ func (t *Tracker) ActiveIncrease(nodeGroupID string) int {
 	return req.Increase
 }
 
-// ActiveIncreases returns a snapshot map of node group ID to recorded scale-up increase
-// for all currently active scale-up requests.
-func (t *Tracker) ActiveIncreases() map[string]int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	result := make(map[string]int, len(t.requests))
-	for ngID, req := range t.requests {
-		result[ngID] = req.Increase
-	}
-	return result
-}
-
 // IsScalingUp returns true if the node group has an active scale-up request with pending capacity
 // in the given observation.
 func (t *Tracker) IsScalingUp(ctx context.Context, obs *observer.Observation, nodeGroupID string) bool {
