@@ -30,6 +30,7 @@ import (
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleup"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -284,7 +285,7 @@ func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 
 			clusterState.acceptableRanges = map[string]acceptableRange{ngName: tc.initialRange}
 			if tc.scaleUpRequest != nil {
-				clusterState.scaleUpRequests = map[string]*ScaleUpRequest{ngName: tc.scaleUpRequest}
+				clusterState.RegisterScaleUp(context.Background(), provider.GetNodeGroup(ngName), tc.scaleUpRequest.Increase, now)
 			}
 			provider.GetNodeGroup(ngName).(*testprovider.TestNodeGroup).SetTargetSize(tc.newTarget)
 
@@ -715,7 +716,10 @@ func TestLongUnregisteredNodesKeepExtendedScaleUpInProgress(t *testing.T) {
 	// A second scale-up moves the deadline past the point where ng1-2 becomes long-unregistered.
 	ng1.(*testprovider.TestNodeGroup).SetTargetSize(3)
 	clusterstate.RegisterScaleUp(context.Background(), ng1, 1, now.Add(5*time.Minute))
-	assert.Equal(t, now.Add(-15*time.Minute), clusterstate.scaleUpRequests["ng1"].IgnoreUnregisteredBefore)
+	scaleUpTime, err := clusterstate.NodeGroupScaleUpTime(ng1)
+	assert.NoError(t, err)
+	assert.Equal(t, now.Add(5*time.Minute), scaleUpTime)
+	assert.Equal(t, 2, clusterstate.scaleUpTracker.ActiveIncrease("ng1"))
 	provider.AddNode("ng1", ng1_3)
 
 	longUnregistered := now.Add(16 * time.Minute)
@@ -767,9 +771,6 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	upcoming, ok := clusterstate.getUpcomingNodesInNodeGroup(context.Background(), "ng1")
 	assert.True(t, ok)
 	assert.Equal(t, -1, upcoming)
-	ignoreUnregisteredBefore := clusterstate.scaleUpRequests["ng1"].IgnoreUnregisteredBefore
-	assert.False(t, clusterstate.observer.Latest().UnregisteredNodes["ng1-3"].UnregisteredSince.Before(ignoreUnregisteredBefore))
-	assert.False(t, clusterstate.areThereUpcomingNodesInNodeGroup(context.Background(), "ng1", ignoreUnregisteredBefore))
 	assert.False(t, clusterstate.IsNodeGroupScalingUp(context.Background(), "ng1"))
 }
 
@@ -918,7 +919,7 @@ func TestRegisterRemovedUnregisteredNodes(t *testing.T) {
 			clusterstate.RegisterRemovedUnregisteredNodes(ctx, ng1, tc.removed, now)
 
 			if tc.wantScaleUpRequestDelta > 0 {
-				assert.Equal(t, tc.wantScaleUpRequestDelta, clusterstate.scaleUpRequests["ng1"].Increase)
+				assert.Equal(t, tc.wantScaleUpRequestDelta, clusterstate.scaleUpTracker.ActiveIncrease("ng1"))
 			} else {
 				assert.False(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 			}
@@ -1474,30 +1475,36 @@ func TestUpdateScaleUp(t *testing.T) {
 	)
 
 	// Test cases for `RegisterScaleUp`
-	clusterstate.RegisterScaleUp(context.Background(), provider.GetNodeGroup("ng1"), 100, now)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].Increase, 100)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].Time, now)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].ExpectedAddTime, now.Add(10*time.Second))
+	ng1 := provider.GetNodeGroup("ng1")
+	clusterstate.RegisterScaleUp(context.Background(), ng1, 100, now)
+	assert.Equal(t, 100, clusterstate.scaleUpTracker.ActiveIncrease("ng1"))
+	gotTime, err := clusterstate.NodeGroupScaleUpTime(ng1)
+	assert.NoError(t, err)
+	assert.Equal(t, now, gotTime)
 
 	// expect no change of times on negative delta
-	clusterstate.RegisterScaleUp(context.Background(), provider.GetNodeGroup("ng1"), -20, later)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].Increase, 80)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].Time, now)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].ExpectedAddTime, now.Add(10*time.Second))
+	clusterstate.RegisterScaleUp(context.Background(), ng1, -20, later)
+	assert.Equal(t, 80, clusterstate.scaleUpTracker.ActiveIncrease("ng1"))
+	gotTime, err = clusterstate.NodeGroupScaleUpTime(ng1)
+	assert.NoError(t, err)
+	assert.Equal(t, now, gotTime)
 
 	// update times on positive delta
-	clusterstate.RegisterScaleUp(context.Background(), provider.GetNodeGroup("ng1"), 30, later)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].Increase, 110)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].Time, later)
-	assert.Equal(t, clusterstate.scaleUpRequests["ng1"].ExpectedAddTime, later.Add(10*time.Second))
+	clusterstate.RegisterScaleUp(context.Background(), ng1, 30, later)
+	assert.Equal(t, 110, clusterstate.scaleUpTracker.ActiveIncrease("ng1"))
+	gotTime, err = clusterstate.NodeGroupScaleUpTime(ng1)
+	assert.NoError(t, err)
+	assert.Equal(t, later, gotTime)
 
-	// if we get below 0 scalup is deleted
-	clusterstate.RegisterScaleUp(context.Background(), provider.GetNodeGroup("ng1"), -200, now)
-	assert.Nil(t, clusterstate.scaleUpRequests["ng1"])
+	// if we get below 0 scaleup is deleted
+	clusterstate.RegisterScaleUp(context.Background(), ng1, -200, now)
+	assert.False(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
+	assert.Equal(t, 0, clusterstate.scaleUpTracker.ActiveIncrease("ng1"))
 
-	// If new scalup is registered with negative delta nothing should happen
-	clusterstate.RegisterScaleUp(context.Background(), provider.GetNodeGroup("ng1"), -200, now)
-	assert.Nil(t, clusterstate.scaleUpRequests["ng1"])
+	// If new scaleup is registered with negative delta nothing should happen
+	clusterstate.RegisterScaleUp(context.Background(), ng1, -200, now)
+	assert.False(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
+	assert.Equal(t, 0, clusterstate.scaleUpTracker.ActiveIncrease("ng1"))
 }
 
 func TestScaleUpFailures(t *testing.T) {
@@ -1650,9 +1657,15 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 				provider.AddNodeGroup(nodeGroupName, 0, 1000, targetSize)
 			}
 
+			tracker := scaleup.NewTracker(scaleup.Config{
+				ProvisionTimeGetter: nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+			})
+			for nodeGroupName, req := range tc.scaleUpRequests {
+				tracker.RegisterScaleUp(context.Background(), provider.GetNodeGroup(nodeGroupName), req.Increase, time.Now())
+			}
 			clusterState := &ClusterStateRegistry{
 				cloudProvider:              provider,
-				scaleUpRequests:            tc.scaleUpRequests,
+				scaleUpTracker:             tracker,
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
 			obs := &observer.Observation{
@@ -2316,8 +2329,7 @@ func TestGetUpcomingNodesBackedVsUnbacked(t *testing.T) {
 			assert.Len(t, readiness.Ready, tc.readyNodes)
 			assert.Len(t, readiness.NotStarted, tc.notStartedNodes)
 			assert.Len(t, readiness.Unregistered, tc.unregisteredNodes)
-			_, hasScaleUpRequest := clusterstate.scaleUpRequests[ngId]
-			assert.Equal(t, tc.scaleUpRequestDelta > 0, hasScaleUpRequest)
+			assert.Equal(t, tc.scaleUpRequestDelta > 0, clusterstate.HasNodeGroupStartedScaleUp(ngId))
 			assert.Equal(t, tc.backedOff, clusterstate.BackoffStatusForNodeGroup(ctx, nodeGroup, now).IsBackedOff)
 
 			upcomingNodes, upcomingRegistered := clusterstate.GetUpcomingNodes(ctx)
@@ -2374,7 +2386,7 @@ func TestGetUpcomingNodesAfterRestart(t *testing.T) {
 	// After the restart: the in-memory scale-up request is gone, but the nodes are still coming up.
 	after := newCSR()
 	assert.NoError(t, after.UpdateNodes(ctx, nodes, now))
-	assert.Empty(t, after.scaleUpRequests)
+	assert.False(t, after.HasNodeGroupStartedScaleUp("ng1"))
 	upcomingAfter, registeredAfter := after.GetUpcomingNodes(ctx)
 	assert.Equal(t, upcomingBefore, upcomingAfter)
 	assert.Equal(t, registeredBefore, registeredAfter)
@@ -2490,7 +2502,7 @@ func TestExpiredScaleUpRevertsTargetSize(t *testing.T) {
 	mockMetrics.AssertCalled(t, "RegisterFailedScaleUp", metrics.Timeout, "", "", "")
 
 	// Verify the scale-up request was removed from the registry
-	assert.Nil(t, clusterstate.scaleUpRequests["ng1"])
+	assert.False(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 
 	failures := clusterstate.GetScaleUpFailures()
 	assert.Equal(t, map[string][]scaleupfailures.Record{
@@ -2576,7 +2588,7 @@ func TestExpiredScaleUpRevertsTargetSizeHandlesError(t *testing.T) {
 	}
 
 	// The scale-up request should still be removed even when DecreaseTargetSize fails
-	assert.Nil(t, clusterstate.scaleUpRequests["ng1"])
+	assert.False(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 
 	failures := clusterstate.GetScaleUpFailures()
 	assert.Equal(t, map[string][]scaleupfailures.Record{
@@ -2649,7 +2661,7 @@ func TestExpiredScaleUpRevertsPartialIncrease(t *testing.T) {
 	mockMetrics.AssertCalled(t, "RegisterFailedScaleUp", metrics.Timeout, "", "", "")
 
 	// Verify the scale-up request was removed
-	assert.Nil(t, clusterstate.scaleUpRequests["ng1"])
+	assert.False(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 
 	failures := clusterstate.GetScaleUpFailures()
 	assert.Equal(t, map[string][]scaleupfailures.Record{
@@ -3142,121 +3154,30 @@ func TestClusterStateRegistryStopIdempotent(t *testing.T) {
 	}
 }
 
-func TestBuildInstanceToErrorCodeMappings(t *testing.T) {
-	codeOOR := errorCode{code: "QUOTA", class: cloudprovider.OutOfResourcesErrorClass}
-	codeOther := errorCode{code: "INTERNAL", class: cloudprovider.OtherErrorClass}
+func TestNilLogRecorderDoesNotPanicOnScaleUpTimeout(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
 
-	assert.Equal(t, "OutOfResource.QUOTA", codeOOR.String())
-	assert.Equal(t, "Other.INTERNAL", codeOther.String())
+	provider := testprovider.NewTestCloudProviderBuilder().
+		WithOnScaleUp(func(nodeGroup string, delta int) error { return nil }).
+		Build()
+	provider.AddNodeGroup("ng1", 0, 10, 2)
+	ng1 := provider.GetNodeGroup("ng1")
 
-	instances := []cloudprovider.Instance{
-		{Id: "nil-status", Status: nil},
-		{Id: "creating-no-err", Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceCreating}},
-		{
-			Id: "running-with-err",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceRunning,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "ignored"},
-			},
-		},
-		{
-			Id: "deleting-with-err",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceDeleting,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "ignored"},
-			},
-		},
-		{
-			Id: "creating-oor-1",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "cpu quota exceeded"},
-			},
-		},
-		{
-			Id: "creating-oor-2-dup-msg",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "cpu quota exceeded"},
-			},
-		},
-		{
-			Id: "creating-oor-3-new-msg",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "gpu quota exceeded"},
-			},
-		},
-		{
-			Id: "creating-other-1",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OtherErrorClass, ErrorCode: "INTERNAL", ErrorMessage: "backend error"},
-			},
-		},
-	}
+	// Passing a typed-nil *utils.LogEventRecorder must not be boxed into a non-nil EventRecorder interface.
+	var nilLogRecorder *utils.LogEventRecorder
+	csr := NewClusterStateRegistry(
+		provider,
+		nilLogRecorder,
+		newBackoff(),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: time.Minute}),
+		&emptyTemplateNodeInfoRegistry{},
+	)
 
-	instanceToCode, uniqueMsgs, codeToInstances := buildInstanceToErrorCodeMappings(instances)
-
-	assert.Equal(t, map[string]errorCode{
-		"creating-oor-1":         codeOOR,
-		"creating-oor-2-dup-msg": codeOOR,
-		"creating-oor-3-new-msg": codeOOR,
-		"creating-other-1":       codeOther,
-	}, instanceToCode)
-
-	require.Len(t, uniqueMsgs, 2)
-	assert.ElementsMatch(t, []string{"cpu quota exceeded", "gpu quota exceeded"}, uniqueMsgs[codeOOR])
-	assert.ElementsMatch(t, []string{"backend error"}, uniqueMsgs[codeOther])
-
-	require.Len(t, codeToInstances, 2)
-	instanceIDs := func(list []cloudprovider.Instance) []string {
-		ids := make([]string, 0, len(list))
-		for _, inst := range list {
-			ids = append(ids, inst.Id)
-		}
-		return ids
-	}
-	assert.ElementsMatch(t, []string{"creating-oor-1", "creating-oor-2-dup-msg", "creating-oor-3-new-msg"}, instanceIDs(codeToInstances[codeOOR]))
-	assert.ElementsMatch(t, []string{"creating-other-1"}, instanceIDs(codeToInstances[codeOther]))
-
-	emptyInstToCode, emptyMsgs, emptyCodeToInst := buildInstanceToErrorCodeMappings(nil)
-	assert.Empty(t, emptyInstToCode)
-	assert.Empty(t, emptyMsgs)
-	assert.Empty(t, emptyCodeToInst)
-}
-
-func TestBuildErrorMessageEventString(t *testing.T) {
-	testCases := []struct {
-		name     string
-		messages []string
-		want     string
-	}{
-		{
-			name:     "empty",
-			messages: nil,
-			want:     "",
-		},
-		{
-			name:     "single message",
-			messages: []string{"err1"},
-			want:     "err1",
-		},
-		{
-			name:     "exactly three messages has no ellipsis",
-			messages: []string{"err1", "err2", "err3"},
-			want:     "err1, err2, err3",
-		},
-		{
-			name:     "more than three messages appends ellipsis",
-			messages: []string{"err1", "err2", "err3", "err4"},
-			want:     "err1, err2, err3, err4, ...",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, buildErrorMessageEventString(tc.messages))
-		})
-	}
+	csr.RegisterScaleUp(ctx, ng1, 2, now.Add(-2*time.Minute))
+	assert.NotPanics(t, func() {
+		err := csr.UpdateNodes(ctx, nil, now)
+		assert.NoError(t, err)
+	})
+	assert.False(t, csr.HasNodeGroupStartedScaleUp("ng1"))
 }

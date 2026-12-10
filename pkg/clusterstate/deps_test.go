@@ -52,6 +52,12 @@ func TestSubpackageDependencyDAG(t *testing.T) {
 			"pkg/cloudprovider":         true,
 			"pkg/config":                true,
 		},
+		"scaleup": {
+			"pkg/clusterstate/observer":                 true,
+			"pkg/cloudprovider":                         true,
+			"pkg/metrics":                               true,
+			"pkg/processors/nodegroups/asyncnodegroups": true,
+		},
 	}
 
 	entries, err := os.ReadDir(".")
