@@ -47,6 +47,11 @@ func TestSubpackageDependencyDAG(t *testing.T) {
 			"pkg/utils/kubernetes":                      true,
 			"pkg/utils/taints":                          true,
 		},
+		"sizecheck": {
+			"pkg/clusterstate/observer": true,
+			"pkg/cloudprovider":         true,
+			"pkg/config":                true,
+		},
 	}
 
 	entries, err := os.ReadDir(".")

@@ -1099,19 +1099,22 @@ func TestIncorrectSize(t *testing.T) {
 	now := time.Now()
 
 	assert.NoError(t, clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1}, now.Add(-5*time.Minute)))
-	incorrect := clusterstate.incorrectNodeGroupSizes["ng1"]
+	incorrect := clusterstate.GetIncorrectNodeGroupSize("ng1")
+	require.NotNil(t, incorrect)
 	assert.Equal(t, 5, incorrect.ExpectedSize)
 	assert.Equal(t, 1, incorrect.CurrentSize)
 	assert.Equal(t, now.Add(-5*time.Minute), incorrect.FirstObserved)
 
 	assert.NoError(t, clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1}, now.Add(-4*time.Minute)))
-	incorrect = clusterstate.incorrectNodeGroupSizes["ng1"]
+	incorrect = clusterstate.GetIncorrectNodeGroupSize("ng1")
+	require.NotNil(t, incorrect)
 	assert.Equal(t, 5, incorrect.ExpectedSize)
 	assert.Equal(t, 1, incorrect.CurrentSize)
 	assert.Equal(t, now.Add(-5*time.Minute), incorrect.FirstObserved)
 
 	assert.NoError(t, clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_1}, now.Add(-3*time.Minute)))
-	incorrect = clusterstate.incorrectNodeGroupSizes["ng1"]
+	incorrect = clusterstate.GetIncorrectNodeGroupSize("ng1")
+	require.NotNil(t, incorrect)
 	assert.Equal(t, 5, incorrect.ExpectedSize)
 	assert.Equal(t, 2, incorrect.CurrentSize)
 	assert.Equal(t, now.Add(-3*time.Minute), incorrect.FirstObserved)
@@ -1660,187 +1663,6 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 
 			clusterState.updateAcceptableRanges(obs)
 			assert.Equal(t, tc.wantAcceptableRanges, clusterState.acceptableRanges)
-		})
-	}
-}
-
-func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
-	timeNow := time.Now()
-	testCases := []struct {
-		name string
-
-		acceptableRanges map[string]acceptableRange
-		readiness        map[string]Readiness
-		incorrectSizes   map[string]IncorrectNodeGroupSize
-
-		wantIncorrectSizes map[string]IncorrectNodeGroupSize
-	}{
-		{
-			name: "node groups with correct sizes",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 10)},
-				"ng2": {Registered: make([]string, 20)},
-			},
-			incorrectSizes:     map[string]IncorrectNodeGroupSize{},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{},
-		},
-		{
-			name: "node groups with correct sizes after not being correct sized",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 10)},
-				"ng2": {Registered: make([]string, 20)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng1": {CurrentSize: 8, ExpectedSize: 10, FirstObserved: timeNow.Add(-time.Hour)},
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow.Add(-time.Minute)},
-			},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{},
-		},
-		{
-			name: "node groups below the target size",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 8)},
-				"ng2": {Registered: make([]string, 15)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng1": {CurrentSize: 8, ExpectedSize: 10, FirstObserved: timeNow},
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow},
-			},
-		},
-		{
-			name: "node groups above the target size",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 12)},
-				"ng2": {Registered: make([]string, 25)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng1": {CurrentSize: 12, ExpectedSize: 10, FirstObserved: timeNow},
-				"ng2": {CurrentSize: 25, ExpectedSize: 20, FirstObserved: timeNow},
-			},
-		},
-		{
-			name: "node groups below the target size with changed delta",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 8)},
-				"ng2": {Registered: make([]string, 15)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng1": {CurrentSize: 7, ExpectedSize: 10, FirstObserved: timeNow.Add(-time.Hour)},
-				"ng2": {CurrentSize: 14, ExpectedSize: 20, FirstObserved: timeNow.Add(-time.Minute)},
-			},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng1": {CurrentSize: 8, ExpectedSize: 10, FirstObserved: timeNow},
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow},
-			},
-		},
-		{
-			name: "node groups below the target size with the same delta",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 8)},
-				"ng2": {Registered: make([]string, 15)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng1": {CurrentSize: 8, ExpectedSize: 10, FirstObserved: timeNow.Add(-time.Hour)},
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow.Add(-time.Minute)},
-			},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng1": {CurrentSize: 8, ExpectedSize: 10, FirstObserved: timeNow.Add(-time.Hour)},
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow.Add(-time.Minute)},
-			},
-		},
-		{
-			name: "node groups below the target size with short unregistered nodes",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 8), Unregistered: make([]string, 2)},
-				"ng2": {Registered: make([]string, 15), Unregistered: make([]string, 3)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow},
-			},
-		},
-		{
-			name: "node groups below the target size with long unregistered nodes",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 8), LongUnregistered: make([]string, 2)},
-				"ng2": {Registered: make([]string, 15), LongUnregistered: make([]string, 3)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow},
-			},
-		},
-		{
-			name: "node groups below the target size with various unregistered nodes",
-			acceptableRanges: map[string]acceptableRange{
-				"ng1": {currentTarget: 10},
-				"ng2": {currentTarget: 20},
-			},
-			readiness: map[string]Readiness{
-				"ng1": {Registered: make([]string, 8), Unregistered: make([]string, 1), LongUnregistered: make([]string, 1)},
-				"ng2": {Registered: make([]string, 15), Unregistered: make([]string, 2), LongUnregistered: make([]string, 2)},
-			},
-			incorrectSizes: map[string]IncorrectNodeGroupSize{},
-			wantIncorrectSizes: map[string]IncorrectNodeGroupSize{
-				"ng2": {CurrentSize: 15, ExpectedSize: 20, FirstObserved: timeNow},
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			provider := testprovider.NewTestCloudProviderBuilder().Build()
-			for nodeGroupName, accRange := range tc.acceptableRanges {
-				provider.AddNodeGroup(nodeGroupName, 0, 1000, accRange.currentTarget)
-			}
-
-			clusterState := &ClusterStateRegistry{
-				cloudProvider:              provider,
-				acceptableRanges:           tc.acceptableRanges,
-				incorrectNodeGroupSizes:    tc.incorrectSizes,
-				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
-			}
-			obs := &observer.Observation{
-				RunningNodeGroups:     provider.NodeGroups(context.Background()),
-				PerNodeGroupReadiness: tc.readiness,
-			}
-
-			clusterState.updateIncorrectNodeGroupSizes(context.Background(), obs, timeNow)
-			assert.Equal(t, tc.wantIncorrectSizes, clusterState.incorrectNodeGroupSizes)
 		})
 	}
 }

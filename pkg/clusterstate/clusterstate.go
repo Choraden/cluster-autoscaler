@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/sizecheck"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown"
 	"sigs.k8s.io/cluster-autoscaler/pkg/metrics"
@@ -94,14 +95,7 @@ type ClusterStateRegistryConfig struct {
 // IncorrectNodeGroupSize contains information about how much the current size of the node group
 // differs from the expected size. Prolonged, stable mismatch is an indication of quota
 // or startup issues.
-type IncorrectNodeGroupSize struct {
-	// ExpectedSize is the size of the node group measured on the cloud provider side.
-	ExpectedSize int
-	// CurrentSize is the size of the node group measured on the kubernetes side.
-	CurrentSize int
-	// FirstObserved is the time when the given difference occurred.
-	FirstObserved time.Time
-}
+type IncorrectNodeGroupSize = sizecheck.IncorrectNodeGroupSize
 
 // UnregisteredNode contains information about nodes that are present on the cluster provider side
 // but failed to register in Kubernetes.
@@ -126,7 +120,7 @@ type ClusterStateRegistry struct {
 	cloudProvider              cloudprovider.CloudProvider
 	acceptableRanges           map[string]acceptableRange
 	unknownTargetSizes         map[string]bool // Running node groups whose target size couldn't be determined in the last update.
-	incorrectNodeGroupSizes    map[string]IncorrectNodeGroupSize
+	sizeChecker                *sizecheck.Checker
 	candidatesForScaleDown     map[string][]string
 	lastStatus                 *api.ClusterAutoscalerStatus
 	lastScaleDownUpdateTime    time.Time
@@ -225,6 +219,10 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		TimeoutConfig: nodeGroupConfigProcessor,
 	}, obsOpts...)
 
+	sizeChecker := sizecheck.New(sizecheck.Config{
+		ProvisionTimeGetter: nodeGroupConfigProcessor,
+	})
+
 	return &ClusterStateRegistry{
 		observer:                   clusterObserver,
 		scaleUpRequests:            make(map[string]*ScaleUpRequest),
@@ -232,7 +230,7 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		cloudProvider:              cloudProvider,
 		config:                     registryOpts.config,
 		acceptableRanges:           make(map[string]acceptableRange),
-		incorrectNodeGroupSizes:    make(map[string]IncorrectNodeGroupSize),
+		sizeChecker:                sizeChecker,
 		candidatesForScaleDown:     make(map[string][]string),
 		backoff:                    backoff,
 		lastStatus:                 utils.EmptyClusterAutoscalerStatus(),
@@ -462,6 +460,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 	metrics.UpdateNodeGroupTargetSize(obs.AllTargetSizes())
 
 	failedScaleUps := csr.updateClusterStateRegistry(ctx, obs, currentTime)
+	csr.sizeChecker.Update(ctx, obs, currentTime)
 
 	// Notify outside the ClusterStateRegistry lock, because observers may take their own locks.
 	for _, f := range failedScaleUps {
@@ -497,7 +496,6 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 	failedScaleUps = append(failedScaleUps, csr.handleInstanceCreationErrors(ctx, obs, currentTime)...)
 	// recalculate acceptable ranges after removing timed out requests
 	csr.updateAcceptableRanges(obs)
-	csr.updateIncorrectNodeGroupSizes(ctx, obs, currentTime)
 	return failedScaleUps
 }
 
@@ -726,49 +724,6 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(obs *observer.Observatio
 
 // Readiness contains readiness information about a group of nodes.
 type Readiness = observer.Readiness
-
-// Calculates which node groups have incorrect size.
-func (csr *ClusterStateRegistry) updateIncorrectNodeGroupSizes(ctx context.Context, obs *observer.Observation, currentTime time.Time) {
-	logger := klog.FromContext(ctx)
-	result := make(map[string]IncorrectNodeGroupSize)
-	if obs == nil {
-		csr.incorrectNodeGroupSizes = result
-		return
-	}
-	for _, nodeGroup := range obs.RunningNodeGroups {
-		accRange, found := csr.acceptableRanges[nodeGroup.Id()]
-		if !found {
-			logger.Info("Acceptable range for node group not found", "nodeGroupId", nodeGroup.Id())
-			continue
-		}
-		readiness, found := obs.PerNodeGroupReadiness[nodeGroup.Id()]
-		if !found {
-			// if minNodes == 0 node group has been scaled to 0 and everything's fine
-			if accRange.minNodes != 0 {
-				logger.Info("Readiness for node group not found", "nodeGroupId", nodeGroup.Id())
-			}
-			continue
-		}
-		unregisteredNodes := len(readiness.Unregistered) + len(readiness.LongUnregistered)
-		if len(readiness.Registered) > accRange.currentTarget ||
-			len(readiness.Registered) < accRange.currentTarget-unregisteredNodes {
-			incorrect := IncorrectNodeGroupSize{
-				CurrentSize:   len(readiness.Registered),
-				ExpectedSize:  accRange.currentTarget,
-				FirstObserved: currentTime,
-			}
-			existing, found := csr.incorrectNodeGroupSizes[nodeGroup.Id()]
-			if found {
-				if incorrect.CurrentSize == existing.CurrentSize &&
-					incorrect.ExpectedSize == existing.ExpectedSize {
-					incorrect = existing
-				}
-			}
-			result[nodeGroup.Id()] = incorrect
-		}
-	}
-	csr.incorrectNodeGroupSizes = result
-}
 
 // GetUnregisteredNodes returns a list of all unregistered nodes.
 func (csr *ClusterStateRegistry) GetUnregisteredNodes() []UnregisteredNode {
@@ -1006,11 +961,10 @@ func buildScaleDownStatusClusterwide(candidates map[string][]string, lastProbed 
 
 // GetIncorrectNodeGroupSize gets IncorrectNodeGroupSizeInformation for the given node group.
 func (csr *ClusterStateRegistry) GetIncorrectNodeGroupSize(nodeGroupName string) *IncorrectNodeGroupSize {
-	result, found := csr.incorrectNodeGroupSizes[nodeGroupName]
-	if !found {
+	if csr.sizeChecker == nil {
 		return nil
 	}
-	return &result
+	return csr.sizeChecker.Get(nodeGroupName)
 }
 
 // GetUpcomingNodes returns how many new nodes will be added shortly to the node groups or should become ready soon.
