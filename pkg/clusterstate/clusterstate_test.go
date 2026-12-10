@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -46,6 +47,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	mockprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/mocks"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/backoff"
 )
@@ -53,11 +55,13 @@ import (
 // GetCloudProviderDeletedNodeNames returns a list of the names of nodes removed
 // from cloud provider but registered in Kubernetes.
 func GetCloudProviderDeletedNodeNames(csr *ClusterStateRegistry) []string {
-	csr.Lock()
-	defer csr.Unlock()
+	obs := csr.latestObservation()
+	if obs == nil {
+		return []string{}
+	}
 
-	result := make([]string, 0, len(csr.deletedNodes))
-	for nodeName := range csr.deletedNodes {
+	result := make([]string, 0, len(obs.DeletedNodes))
+	for nodeName := range obs.DeletedNodes {
 		result = append(result, nodeName)
 	}
 	return result
@@ -261,16 +265,28 @@ func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
 			provider := testprovider.NewTestCloudProviderBuilder().Build()
-			provider.AddNodeGroup(ngName, 0, 1000, tc.newTarget)
+			provider.AddNodeGroup(ngName, 0, 1000, tc.initialRange.currentTarget)
+
+			nodes := make([]*apiv1.Node, 0, len(tc.readiness.Ready))
+			for i := range tc.readiness.Ready {
+				node := BuildTestNode(fmt.Sprintf("%s-node-%d", ngName, i), 1000, 1000)
+				SetNodeReadyState(node, true, now.Add(-time.Minute))
+				provider.AddNode(ngName, node)
+				nodes = append(nodes, node)
+			}
 
 			fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 			clusterState := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{}), &emptyTemplateNodeInfoRegistry{})
+			err := clusterState.UpdateNodes(context.Background(), nodes, now)
+			assert.NoError(t, err)
+
 			clusterState.acceptableRanges = map[string]acceptableRange{ngName: tc.initialRange}
-			clusterState.perNodeGroupReadiness = map[string]Readiness{ngName: tc.readiness}
 			if tc.scaleUpRequest != nil {
 				clusterState.scaleUpRequests = map[string]*ScaleUpRequest{ngName: tc.scaleUpRequest}
 			}
+			provider.GetNodeGroup(ngName).(*testprovider.TestNodeGroup).SetTargetSize(tc.newTarget)
 
 			clusterState.Recalculate(context.Background())
 			assert.Equal(t, tc.wantAcceptableRange, clusterState.acceptableRanges[ngName])
@@ -743,7 +759,8 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_2}, now)
 	assert.NoError(t, err)
 	clusterstate.RegisterScaleUp(context.Background(), ng1, 1, now.Add(time.Minute))
-	clusterstate.updateReadinessStats(context.Background(), now.Add(16*time.Minute))
+	_, err = clusterstate.observer.Observe(context.Background(), []*apiv1.Node{ng1_1, ng1_2}, now.Add(16*time.Minute))
+	assert.NoError(t, err)
 	assert.Equal(t, []string{"ng1-3"}, clusterstate.GetClusterReadiness().LongUnregistered)
 	assert.True(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 
@@ -751,7 +768,7 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, -1, upcoming)
 	ignoreUnregisteredBefore := clusterstate.scaleUpRequests["ng1"].IgnoreUnregisteredBefore
-	assert.False(t, clusterstate.unregisteredNodes["ng1-3"].UnregisteredSince.Before(ignoreUnregisteredBefore))
+	assert.False(t, clusterstate.observer.Latest().UnregisteredNodes["ng1-3"].UnregisteredSince.Before(ignoreUnregisteredBefore))
 	assert.False(t, clusterstate.areThereUpcomingNodesInNodeGroup(context.Background(), "ng1", ignoreUnregisteredBefore))
 	assert.False(t, clusterstate.IsNodeGroupScalingUp(context.Background(), "ng1"))
 }
@@ -1632,12 +1649,16 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 
 			clusterState := &ClusterStateRegistry{
 				cloudProvider:              provider,
-				perNodeGroupReadiness:      tc.readiness,
 				scaleUpRequests:            tc.scaleUpRequests,
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
+			obs := &observer.Observation{
+				RunningNodeGroups:     provider.NodeGroups(context.Background()),
+				TargetSizes:           tc.targetSizes,
+				PerNodeGroupReadiness: tc.readiness,
+			}
 
-			clusterState.updateAcceptableRanges(context.Background(), tc.targetSizes)
+			clusterState.updateAcceptableRanges(obs)
 			assert.Equal(t, tc.wantAcceptableRanges, clusterState.acceptableRanges)
 		})
 	}
@@ -1810,12 +1831,15 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 			clusterState := &ClusterStateRegistry{
 				cloudProvider:              provider,
 				acceptableRanges:           tc.acceptableRanges,
-				perNodeGroupReadiness:      tc.readiness,
 				incorrectNodeGroupSizes:    tc.incorrectSizes,
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
+			obs := &observer.Observation{
+				RunningNodeGroups:     provider.NodeGroups(context.Background()),
+				PerNodeGroupReadiness: tc.readiness,
+			}
 
-			clusterState.updateIncorrectNodeGroupSizes(context.Background(), timeNow)
+			clusterState.updateIncorrectNodeGroupSizes(context.Background(), obs, timeNow)
 			assert.Equal(t, tc.wantIncorrectSizes, clusterState.incorrectNodeGroupSizes)
 		})
 	}
@@ -2559,7 +2583,7 @@ func TestSuspendedNodes(t *testing.T) {
 	ng1_2 := BuildTestNode("ng1-2", 1000, 1000)
 	// Suspended node
 	ng1_2.Status.Conditions = append(ng1_2.Status.Conditions, apiv1.NodeCondition{
-		Type:   apiv1.NodeConditionType(suspendedNodeCondition),
+		Type:   apiv1.NodeConditionType("Suspended"),
 		Status: apiv1.ConditionTrue,
 	})
 
@@ -2598,72 +2622,6 @@ func TestSuspendedNodes(t *testing.T) {
 	// Check status
 	status := clusterstate.GetStatus(context.Background(), now)
 	assert.Equal(t, 1, status.ClusterWide.Health.NodeCounts.Registered.Suspended)
-}
-
-func TestIsSuspendedNode(t *testing.T) {
-	testCases := []struct {
-		name     string
-		node     *apiv1.Node
-		expected bool
-	}{
-		{
-			name: "Node with Suspended=True condition",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{
-						{
-							Type:   apiv1.NodeConditionType(suspendedNodeCondition),
-							Status: apiv1.ConditionTrue,
-						},
-					},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "Node with Suspended=False condition",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{
-						{
-							Type:   apiv1.NodeConditionType(suspendedNodeCondition),
-							Status: apiv1.ConditionFalse,
-						},
-					},
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "Node with other conditions",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{
-						{
-							Type:   apiv1.NodeReady,
-							Status: apiv1.ConditionTrue,
-						},
-					},
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "Node with no conditions",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{},
-				},
-			},
-			expected: false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, isSuspendedNode(tc.node))
-		})
-	}
 }
 
 func TestExpiredScaleUpRevertsTargetSize(t *testing.T) {
@@ -2920,23 +2878,16 @@ func failingTargetSizeNodeGroup(id string, targetSizeErr error) *mockprovider.No
 	return ng
 }
 
-func TestGetTargetSizesContinuesOnPartialFailure(t *testing.T) {
-	provider := testprovider.NewTestCloudProviderBuilder().Build()
-	provider.AddNodeGroup("healthy", 1, 10, 5)
-	provider.InsertNodeGroup(failingTargetSizeNodeGroup("broken", fmt.Errorf("could not find vmss: broken")))
-
-	sizes, err := getTargetSizes(context.Background(), provider)
-	assert.ErrorContains(t, err, "node group broken")
-	assert.Equal(t, map[string]int{"healthy": 5}, sizes)
-}
-
-func TestGetTargetSizesAllFail(t *testing.T) {
+func TestUpdateNodesFailsWhenAllNodeGroupTargetSizesFail(t *testing.T) {
 	provider := testprovider.NewTestCloudProviderBuilder().Build()
 	provider.InsertNodeGroup(failingTargetSizeNodeGroup("broken", fmt.Errorf("could not find vmss: broken")))
 
-	sizes, err := getTargetSizes(context.Background(), provider)
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	clusterstate := newTestClusterStateRegistry(provider, fakeLogRecorder)
+
+	err := clusterstate.UpdateNodes(context.Background(), nil, time.Now())
 	assert.ErrorContains(t, err, "node group broken")
-	assert.Empty(t, sizes)
 }
 
 func TestUpdateNodesContinuesWhenOneNodeGroupTargetSizeFails(t *testing.T) {
@@ -3308,8 +3259,6 @@ func TestWithNodeInstancesCacheNilFallback(t *testing.T) {
 		WithNodeInstancesCache(nil),
 	)
 
-	assert.IsType(t, &utils.CloudProviderNodeInstancesCache{}, csr.cloudProviderNodeInstancesCache)
-
 	err := csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now)
 	assert.NoError(t, err)
 	unregistered := csr.GetUnregisteredNodes()
@@ -3368,5 +3317,124 @@ func TestClusterStateRegistryStopIdempotent(t *testing.T) {
 	case <-stub.startInterrupt:
 	default:
 		t.Fatal("expected interrupt channel to be closed after Stop")
+	}
+}
+
+func TestBuildInstanceToErrorCodeMappings(t *testing.T) {
+	codeOOR := errorCode{code: "QUOTA", class: cloudprovider.OutOfResourcesErrorClass}
+	codeOther := errorCode{code: "INTERNAL", class: cloudprovider.OtherErrorClass}
+
+	assert.Equal(t, "OutOfResource.QUOTA", codeOOR.String())
+	assert.Equal(t, "Other.INTERNAL", codeOther.String())
+
+	instances := []cloudprovider.Instance{
+		{Id: "nil-status", Status: nil},
+		{Id: "creating-no-err", Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceCreating}},
+		{
+			Id: "running-with-err",
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceRunning,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "ignored"},
+			},
+		},
+		{
+			Id: "deleting-with-err",
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceDeleting,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "ignored"},
+			},
+		},
+		{
+			Id: "creating-oor-1",
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "cpu quota exceeded"},
+			},
+		},
+		{
+			Id: "creating-oor-2-dup-msg",
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "cpu quota exceeded"},
+			},
+		},
+		{
+			Id: "creating-oor-3-new-msg",
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "gpu quota exceeded"},
+			},
+		},
+		{
+			Id: "creating-other-1",
+			Status: &cloudprovider.InstanceStatus{
+				State:     cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OtherErrorClass, ErrorCode: "INTERNAL", ErrorMessage: "backend error"},
+			},
+		},
+	}
+
+	instanceToCode, uniqueMsgs, codeToInstances := buildInstanceToErrorCodeMappings(instances)
+
+	assert.Equal(t, map[string]errorCode{
+		"creating-oor-1":         codeOOR,
+		"creating-oor-2-dup-msg": codeOOR,
+		"creating-oor-3-new-msg": codeOOR,
+		"creating-other-1":       codeOther,
+	}, instanceToCode)
+
+	require.Len(t, uniqueMsgs, 2)
+	assert.ElementsMatch(t, []string{"cpu quota exceeded", "gpu quota exceeded"}, uniqueMsgs[codeOOR])
+	assert.ElementsMatch(t, []string{"backend error"}, uniqueMsgs[codeOther])
+
+	require.Len(t, codeToInstances, 2)
+	instanceIDs := func(list []cloudprovider.Instance) []string {
+		ids := make([]string, 0, len(list))
+		for _, inst := range list {
+			ids = append(ids, inst.Id)
+		}
+		return ids
+	}
+	assert.ElementsMatch(t, []string{"creating-oor-1", "creating-oor-2-dup-msg", "creating-oor-3-new-msg"}, instanceIDs(codeToInstances[codeOOR]))
+	assert.ElementsMatch(t, []string{"creating-other-1"}, instanceIDs(codeToInstances[codeOther]))
+
+	emptyInstToCode, emptyMsgs, emptyCodeToInst := buildInstanceToErrorCodeMappings(nil)
+	assert.Empty(t, emptyInstToCode)
+	assert.Empty(t, emptyMsgs)
+	assert.Empty(t, emptyCodeToInst)
+}
+
+func TestBuildErrorMessageEventString(t *testing.T) {
+	testCases := []struct {
+		name     string
+		messages []string
+		want     string
+	}{
+		{
+			name:     "empty",
+			messages: nil,
+			want:     "",
+		},
+		{
+			name:     "single message",
+			messages: []string{"err1"},
+			want:     "err1",
+		},
+		{
+			name:     "exactly three messages has no ellipsis",
+			messages: []string{"err1", "err2", "err3"},
+			want:     "err1, err2, err3",
+		},
+		{
+			name:     "more than three messages appends ellipsis",
+			messages: []string{"err1", "err2", "err3", "err4"},
+			want:     "err1, err2, err3, err4, ...",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, buildErrorMessageEventString(tc.messages))
+		})
 	}
 }

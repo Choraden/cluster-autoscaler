@@ -14,11 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package clusterstate
+package observer
 
 import (
-	"fmt"
-	"strings"
 	"time"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -137,57 +135,4 @@ func findNotRegisteredNodes(allNodes []*apiv1.Node, instances map[string][]cloud
 
 func expectedToRegister(instance cloudprovider.Instance) bool {
 	return instance.Status == nil || (instance.Status.State != cloudprovider.InstanceDeleting && instance.Status.ErrorInfo == nil)
-}
-
-func buildErrorMessageEventString(uniqErrorMessages []string) string {
-	var sb strings.Builder
-	maxErrors := 3
-	for i, errorMessage := range uniqErrorMessages {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteString(errorMessage)
-	}
-	if len(uniqErrorMessages) > maxErrors {
-		sb.WriteString(", ...")
-	}
-	return sb.String()
-}
-
-type errorCode struct {
-	code  string
-	class cloudprovider.InstanceErrorClass
-}
-
-func (c errorCode) String() string {
-	return fmt.Sprintf("%v.%v", c.class, c.code)
-}
-
-func buildInstanceToErrorCodeMappings(instances []cloudprovider.Instance) (instanceToErrorCode map[string]errorCode, uniqueErrorMessagesForErrorCode map[errorCode][]string, errorCodeToInstance map[errorCode][]cloudprovider.Instance) {
-	instanceToErrorCode = make(map[string]errorCode)
-	uniqueErrorMessagesForErrorCode = make(map[errorCode][]string)
-	errorCodeToInstance = make(map[errorCode][]cloudprovider.Instance)
-
-	uniqErrorMessagesForErrorCodeTmp := make(map[errorCode]map[string]bool)
-	for _, instance := range instances {
-		if instance.Status != nil && instance.Status.State == cloudprovider.InstanceCreating && instance.Status.ErrorInfo != nil {
-			errorInfo := instance.Status.ErrorInfo
-			code := errorCode{errorInfo.ErrorCode, errorInfo.ErrorClass}
-
-			if _, found := uniqErrorMessagesForErrorCodeTmp[code]; !found {
-				uniqErrorMessagesForErrorCodeTmp[code] = make(map[string]bool)
-			}
-			instanceToErrorCode[instance.Id] = code
-			uniqErrorMessagesForErrorCodeTmp[code][errorInfo.ErrorMessage] = true
-			errorCodeToInstance[code] = append(errorCodeToInstance[code], instance)
-		}
-	}
-
-	for code, uniqueErrorMessages := range uniqErrorMessagesForErrorCodeTmp {
-		for errorMessage := range uniqueErrorMessages {
-			uniqueErrorMessagesForErrorCode[code] = append(uniqueErrorMessagesForErrorCode[code], errorMessage)
-		}
-	}
-
-	return
 }

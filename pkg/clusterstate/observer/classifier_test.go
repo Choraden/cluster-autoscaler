@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package clusterstate
+package observer
 
 import (
 	"testing"
@@ -546,125 +546,6 @@ func TestFindNotRegisteredNodes(t *testing.T) {
 				gotIDs = append(gotIDs, u.Node.Name)
 			}
 			assert.ElementsMatch(t, tc.wantIDs, gotIDs)
-		})
-	}
-}
-
-func TestBuildInstanceToErrorCodeMappings(t *testing.T) {
-	codeOOR := errorCode{code: "QUOTA", class: cloudprovider.OutOfResourcesErrorClass}
-	codeOther := errorCode{code: "INTERNAL", class: cloudprovider.OtherErrorClass}
-
-	assert.Equal(t, "OutOfResource.QUOTA", codeOOR.String())
-	assert.Equal(t, "Other.INTERNAL", codeOther.String())
-
-	instances := []cloudprovider.Instance{
-		{Id: "nil-status", Status: nil},
-		{Id: "creating-no-err", Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceCreating}},
-		{
-			Id: "running-with-err",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceRunning,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "ignored"},
-			},
-		},
-		{
-			Id: "deleting-with-err",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceDeleting,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "ignored"},
-			},
-		},
-		{
-			Id: "creating-oor-1",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "cpu quota exceeded"},
-			},
-		},
-		{
-			Id: "creating-oor-2-dup-msg",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "cpu quota exceeded"},
-			},
-		},
-		{
-			Id: "creating-oor-3-new-msg",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "gpu quota exceeded"},
-			},
-		},
-		{
-			Id: "creating-other-1",
-			Status: &cloudprovider.InstanceStatus{
-				State:     cloudprovider.InstanceCreating,
-				ErrorInfo: &cloudprovider.InstanceErrorInfo{ErrorClass: cloudprovider.OtherErrorClass, ErrorCode: "INTERNAL", ErrorMessage: "backend error"},
-			},
-		},
-	}
-
-	instanceToCode, uniqueMsgs, codeToInstances := buildInstanceToErrorCodeMappings(instances)
-
-	assert.Equal(t, map[string]errorCode{
-		"creating-oor-1":         codeOOR,
-		"creating-oor-2-dup-msg": codeOOR,
-		"creating-oor-3-new-msg": codeOOR,
-		"creating-other-1":       codeOther,
-	}, instanceToCode)
-
-	require.Len(t, uniqueMsgs, 2)
-	assert.ElementsMatch(t, []string{"cpu quota exceeded", "gpu quota exceeded"}, uniqueMsgs[codeOOR])
-	assert.ElementsMatch(t, []string{"backend error"}, uniqueMsgs[codeOther])
-
-	require.Len(t, codeToInstances, 2)
-	instanceIDs := func(list []cloudprovider.Instance) []string {
-		ids := make([]string, 0, len(list))
-		for _, inst := range list {
-			ids = append(ids, inst.Id)
-		}
-		return ids
-	}
-	assert.ElementsMatch(t, []string{"creating-oor-1", "creating-oor-2-dup-msg", "creating-oor-3-new-msg"}, instanceIDs(codeToInstances[codeOOR]))
-	assert.ElementsMatch(t, []string{"creating-other-1"}, instanceIDs(codeToInstances[codeOther]))
-
-	emptyInstToCode, emptyMsgs, emptyCodeToInst := buildInstanceToErrorCodeMappings(nil)
-	assert.Empty(t, emptyInstToCode)
-	assert.Empty(t, emptyMsgs)
-	assert.Empty(t, emptyCodeToInst)
-}
-
-func TestBuildErrorMessageEventString(t *testing.T) {
-	testCases := []struct {
-		name     string
-		messages []string
-		want     string
-	}{
-		{
-			name:     "empty",
-			messages: nil,
-			want:     "",
-		},
-		{
-			name:     "single message",
-			messages: []string{"err1"},
-			want:     "err1",
-		},
-		{
-			name:     "exactly three messages has no ellipsis",
-			messages: []string{"err1", "err2", "err3"},
-			want:     "err1, err2, err3",
-		},
-		{
-			name:     "more than three messages appends ellipsis",
-			messages: []string{"err1", "err2", "err3", "err4"},
-			want:     "err1, err2, err3, err4, ...",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, buildErrorMessageEventString(tc.messages))
 		})
 	}
 }
