@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -40,7 +39,6 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 
 	klog "k8s.io/klog/v2"
 )
@@ -52,8 +50,6 @@ const (
 	maxErrorMessageSize = 500
 	// messageTrancated is displayed at the end of a trancated message.
 	messageTrancated = "<truncated>"
-	// suspendedNodeCondition is the node condition type for suspended nodes.
-	suspendedNodeCondition = "Suspended"
 )
 
 // ScaleUpRequest contains information about the requested node group scale up.
@@ -289,7 +285,7 @@ func (csr *ClusterStateRegistry) NodeGroupScaleUpTime(nodeGroup cloudprovider.No
 
 func (csr *ClusterStateRegistry) registerOrUpdateScaleUpNoLock(ctx context.Context, nodeGroup cloudprovider.NodeGroup, delta int, currentTime time.Time) {
 	logger := klog.FromContext(ctx)
-	maxNodeProvisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup)
+	maxNodeProvisionTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 	if err != nil {
 		logger.Info("Couldn't update scale up request: failed to get maxNodeProvisionTime for node group", "nodeGroupId", nodeGroup.Id(), "err", err)
 		return
@@ -470,7 +466,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context, nodes []*apiv1.Node,
 	cloudProviderNodeInstances map[string][]cloudprovider.Instance, currentTime time.Time, targetSizes map[string]int) []failedScaleUp {
 	cloudProviderNodesRemoved := csr.getCloudProviderDeletedNodes(ctx, nodes)
-	notRegistered := getNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
+	notRegistered := findNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
 
 	csr.Lock()
 	defer csr.Unlock()
@@ -761,37 +757,9 @@ type Readiness struct {
 	ResourceUnready []string
 }
 
-func isSuspendedNode(node *apiv1.Node) bool {
-	for _, condition := range node.Status.Conditions {
-		if condition.Type == suspendedNodeCondition {
-			return condition.Status == apiv1.ConditionTrue
-		}
-	}
-	return false
-}
-
 func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, currentTime time.Time) {
 	logger := klog.FromContext(ctx)
-	perNodeGroup := make(map[string]Readiness)
-	total := Readiness{Time: currentTime}
-	update := func(current Readiness, node *apiv1.Node, nr kube_util.NodeReadiness, maxNodeStartupTime time.Duration) Readiness {
-		current.Registered = append(current.Registered, node.Name)
-		if _, isDeleted := csr.deletedNodes[node.Name]; isDeleted {
-			current.Deleted = append(current.Deleted, node.Name)
-		} else if isSuspendedNode(node) {
-			current.Suspended = append(current.Suspended, node.Name)
-		} else if nr.Ready {
-			current.Ready = append(current.Ready, node.Name)
-		} else if node.CreationTimestamp.Time.Add(maxNodeStartupTime).After(currentTime) {
-			current.NotStarted = append(current.NotStarted, node.Name)
-		} else {
-			current.Unready = append(current.Unready, node.Name)
-			if nr.Reason == kube_util.ResourceUnready {
-				current.ResourceUnready = append(current.ResourceUnready, node.Name)
-			}
-		}
-		return current
-	}
+	registeredInputs := make([]registeredNodeInput, 0, len(csr.nodes))
 
 	for _, node := range csr.nodes {
 		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, node)
@@ -804,6 +772,7 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 		}
 		logger.V(5).Info("Node: using maxNodeStartupTime", "nodeName", node.Name, "maxNodeStartupTime", maxNodeStartupTime)
 
+		var nodeGroupID string
 		// Node is most likely not autoscaled, however check the errors.
 		if nodeGroup == nil {
 			if errNg != nil {
@@ -813,11 +782,20 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 				logger.Info("Failed to get readiness info for node", "nodeName", node.Name, "err", errReady)
 			}
 		} else {
-			perNodeGroup[nodeGroup.Id()] = update(perNodeGroup[nodeGroup.Id()], node, nr, maxNodeStartupTime)
+			nodeGroupID = nodeGroup.Id()
 		}
-		total = update(total, node, nr, maxNodeStartupTime)
+
+		_, isDeleted := csr.deletedNodes[node.Name]
+		registeredInputs = append(registeredInputs, registeredNodeInput{
+			Node:               node,
+			NodeGroupID:        nodeGroupID,
+			Readiness:          nr,
+			MaxNodeStartupTime: maxNodeStartupTime,
+			IsDeleted:          isDeleted,
+		})
 	}
 
+	unregisteredInputs := make([]unregisteredNodeInput, 0, len(csr.unregisteredNodes))
 	for _, unregistered := range csr.unregisteredNodes {
 		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, unregistered.Node)
 		if errNg != nil {
@@ -828,29 +806,23 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 			logger.Info("Nodegroup is nil for node", "nodeName", unregistered.Node.Name)
 			continue
 		}
-		perNgCopy := perNodeGroup[nodeGroup.Id()]
-		maxNodeProvisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup)
+		maxNodeProvisionTime, err := csr.nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 		if err != nil {
 			logger.Info("Failed to get maxNodeProvisionTime for node in node group", "nodeName", unregistered.Node.Name, "nodeGroupId", nodeGroup.Id(), "err", err)
 			continue
 		}
-		if unregistered.UnregisteredSince.Add(maxNodeProvisionTime).Before(currentTime) {
-			perNgCopy.LongUnregistered = append(perNgCopy.LongUnregistered, unregistered.Node.Name)
-			total.LongUnregistered = append(total.LongUnregistered, unregistered.Node.Name)
-		} else {
-			perNgCopy.Unregistered = append(perNgCopy.Unregistered, unregistered.Node.Name)
-			total.Unregistered = append(total.Unregistered, unregistered.Node.Name)
-		}
-		perNodeGroup[nodeGroup.Id()] = perNgCopy
+		unregisteredInputs = append(unregisteredInputs, unregisteredNodeInput{
+			Node:                 unregistered,
+			NodeGroupID:          nodeGroup.Id(),
+			MaxNodeProvisionTime: maxNodeProvisionTime,
+		})
 	}
+
+	perNodeGroup, total := classifyNodes(registeredInputs, unregisteredInputs, currentTime)
 	if len(total.LongUnregistered) > 0 {
 		logger.V(3).Info("Found longUnregistered Nodes", "nodesCount", len(total.LongUnregistered))
 	}
 
-	for ngId, ngReadiness := range perNodeGroup {
-		ngReadiness.Time = currentTime
-		perNodeGroup[ngId] = ngReadiness
-	}
 	csr.perNodeGroupReadiness = perNodeGroup
 	csr.totalReadiness = total
 }
@@ -1244,32 +1216,6 @@ func (csr *ClusterStateRegistry) getCloudProviderNodeInstances(ctx context.Conte
 	return csr.cloudProviderNodeInstancesCache.GetCloudProviderNodeInstances(ctx)
 }
 
-// Calculates which of the existing cloud provider nodes are not yet registered in Kubernetes.
-// As we are expecting for those instances to be Ready soon (O(~minutes)), to speed up the scaling process,
-// we are injecting a temporary, fake nodes to continue scaling based on in-memory cluster state.
-func getNotRegisteredNodes(allNodes []*apiv1.Node, cloudProviderNodeInstances map[string][]cloudprovider.Instance, time time.Time) []UnregisteredNode {
-	registered := sets.NewString()
-	for _, node := range allNodes {
-		registered.Insert(node.Spec.ProviderID)
-	}
-	notRegistered := make([]UnregisteredNode, 0)
-	for _, instances := range cloudProviderNodeInstances {
-		for _, instance := range instances {
-			if !registered.Has(instance.Id) && expectedToRegister(instance) {
-				notRegistered = append(notRegistered, UnregisteredNode{
-					Node:              FakeNode(instance, cloudprovider.FakeNodeUnregistered),
-					UnregisteredSince: time,
-				})
-			}
-		}
-	}
-	return notRegistered
-}
-
-func expectedToRegister(instance cloudprovider.Instance) bool {
-	return instance.Status == nil || (instance.Status.State != cloudprovider.InstanceDeleting && instance.Status.ErrorInfo == nil)
-}
-
 // Calculates which of the registered nodes in Kubernetes that do not exist in cloud provider.
 func (csr *ClusterStateRegistry) getCloudProviderDeletedNodes(ctx context.Context, allNodes []*apiv1.Node) []*apiv1.Node {
 	nodesRemoved := make([]*apiv1.Node, 0)
@@ -1331,8 +1277,8 @@ func (csr *ClusterStateRegistry) handleInstanceCreationErrorsForNodeGroup(
 
 	logger := klog.FromContext(ctx)
 	var failedScaleUps []failedScaleUp
-	_, currentUniqueErrorMessagesForErrorCode, currentErrorCodeToInstance := csr.buildInstanceToErrorCodeMappings(currentInstances)
-	previousInstanceToErrorCode, _, _ := csr.buildInstanceToErrorCodeMappings(previousInstances)
+	_, currentUniqueErrorMessagesForErrorCode, currentErrorCodeToInstance := buildInstanceToErrorCodeMappings(currentInstances)
+	previousInstanceToErrorCode, _, _ := buildInstanceToErrorCodeMappings(previousInstances)
 
 	for errorCode, instances := range currentErrorCodeToInstance {
 		if len(instances) > 0 {
@@ -1362,7 +1308,7 @@ func (csr *ClusterStateRegistry) handleInstanceCreationErrorsForNodeGroup(
 				len(unseenInstanceIds),
 				nodeGroup.Id(),
 				errorCode,
-				csr.buildErrorMessageEventString(currentUniqueErrorMessagesForErrorCode[errorCode]))
+				buildErrorMessageEventString(currentUniqueErrorMessagesForErrorCode[errorCode]))
 			// Decrease the scale up request by the number of deleted nodes
 			csr.registerOrUpdateScaleUpNoLock(ctx, nodeGroup, -len(unseenInstanceIds), currentTime)
 			failedScaleUps = append(failedScaleUps, failedScaleUp{
@@ -1371,66 +1317,12 @@ func (csr *ClusterStateRegistry) handleInstanceCreationErrorsForNodeGroup(
 				errorInfo: cloudprovider.InstanceErrorInfo{
 					ErrorClass:   errorCode.class,
 					ErrorCode:    errorCode.code,
-					ErrorMessage: csr.buildErrorMessageEventString(currentUniqueErrorMessagesForErrorCode[errorCode]),
+					ErrorMessage: buildErrorMessageEventString(currentUniqueErrorMessagesForErrorCode[errorCode]),
 				},
 			})
 		}
 	}
 	return failedScaleUps
-}
-
-func (csr *ClusterStateRegistry) buildErrorMessageEventString(uniqErrorMessages []string) string {
-	var sb strings.Builder
-	maxErrors := 3
-	for i, errorMessage := range uniqErrorMessages {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteString(errorMessage)
-
-	}
-	if len(uniqErrorMessages) > maxErrors {
-		sb.WriteString(", ...")
-	}
-	return sb.String()
-}
-
-type errorCode struct {
-	code  string
-	class cloudprovider.InstanceErrorClass
-}
-
-func (c errorCode) String() string {
-	return fmt.Sprintf("%v.%v", c.class, c.code)
-}
-
-func (csr *ClusterStateRegistry) buildInstanceToErrorCodeMappings(instances []cloudprovider.Instance) (instanceToErrorCode map[string]errorCode, uniqueErrorMessagesForErrorCode map[errorCode][]string, errorCodeToInstance map[errorCode][]cloudprovider.Instance) {
-	instanceToErrorCode = make(map[string]errorCode)
-	uniqueErrorMessagesForErrorCode = make(map[errorCode][]string)
-	errorCodeToInstance = make(map[errorCode][]cloudprovider.Instance)
-
-	uniqErrorMessagesForErrorCodeTmp := make(map[errorCode]map[string]bool)
-	for _, instance := range instances {
-		if instance.Status != nil && instance.Status.State == cloudprovider.InstanceCreating && instance.Status.ErrorInfo != nil {
-			errorInfo := instance.Status.ErrorInfo
-			errorCode := errorCode{errorInfo.ErrorCode, errorInfo.ErrorClass}
-
-			if _, found := uniqErrorMessagesForErrorCodeTmp[errorCode]; !found {
-				uniqErrorMessagesForErrorCodeTmp[errorCode] = make(map[string]bool)
-			}
-			instanceToErrorCode[instance.Id] = errorCode
-			uniqErrorMessagesForErrorCodeTmp[errorCode][errorInfo.ErrorMessage] = true
-			errorCodeToInstance[errorCode] = append(errorCodeToInstance[errorCode], instance)
-		}
-	}
-
-	for errorCode, uniqueErrorMessages := range uniqErrorMessagesForErrorCodeTmp {
-		for errorMessage := range uniqueErrorMessages {
-			uniqueErrorMessagesForErrorCode[errorCode] = append(uniqueErrorMessagesForErrorCode[errorCode], errorMessage)
-		}
-	}
-
-	return
 }
 
 // GetCreatedNodesWithErrors returns a map from node group id to list of nodes which reported a create error.
@@ -1440,7 +1332,7 @@ func (csr *ClusterStateRegistry) GetCreatedNodesWithErrors() map[string][]*apiv1
 
 	nodesWithCreateErrors := make(map[string][]*apiv1.Node)
 	for nodeGroupId, nodeGroupInstances := range csr.cloudProviderNodeInstances {
-		_, _, instancesByErrorCode := csr.buildInstanceToErrorCodeMappings(nodeGroupInstances)
+		_, _, instancesByErrorCode := buildInstanceToErrorCodeMappings(nodeGroupInstances)
 		for _, instances := range instancesByErrorCode {
 			for _, instance := range instances {
 				nodesWithCreateErrors[nodeGroupId] = append(nodesWithCreateErrors[nodeGroupId], FakeNode(instance, cloudprovider.FakeNodeCreateError))
