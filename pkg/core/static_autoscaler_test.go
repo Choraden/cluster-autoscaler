@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ import (
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/sizecheck"
 	clusterstate_utils "sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
@@ -2733,12 +2735,20 @@ func TestRemoveFixNodeTargetSize(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Nothing should be fixed. The incorrect size state is not old enough.
-	removed, err := fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, now.Add(-50*time.Minute))
+	removed, err := clusterState.SizeChecker().FixSizes(context.Background(), sizecheck.FixSizesRequest{
+		Observation:       clusterState.Observer().Latest(),
+		CurrentTime:       now.Add(-50 * time.Minute),
+		NodeGroupDefaults: autoscalingCtx.NodeGroupDefaults,
+	})
 	assert.NoError(t, err)
 	assert.False(t, removed)
 
 	// Node group should be decreased.
-	removed, err = fixNodeGroupSize(context.Background(), autoscalingCtx, clusterState, now)
+	removed, err = clusterState.SizeChecker().FixSizes(context.Background(), sizecheck.FixSizesRequest{
+		Observation:       clusterState.Observer().Latest(),
+		CurrentTime:       now,
+		NodeGroupDefaults: autoscalingCtx.NodeGroupDefaults,
+	})
 	assert.NoError(t, err)
 	assert.True(t, removed)
 	change := core_utils.GetStringFromChan(sizeChanges)
@@ -4507,4 +4517,239 @@ func TestScaleDownUpdatesUnremovableNodesCount(t *testing.T) {
 			assert.Equal(t, wantCalls, planner.unremovableNodesCalls)
 		})
 	}
+}
+
+type reentrantNodesCloudProvider struct {
+	cloudprovider.CloudProvider
+	onNodes func(cloudprovider.NodeGroup)
+}
+
+func (p *reentrantNodesCloudProvider) NodeGroups(ctx context.Context) []cloudprovider.NodeGroup {
+	orig := p.CloudProvider.NodeGroups(ctx)
+	wrapped := make([]cloudprovider.NodeGroup, len(orig))
+	for i, ng := range orig {
+		wrapped[i] = &reentrantNodesNodeGroup{NodeGroup: ng, onNodes: p.onNodes}
+	}
+	return wrapped
+}
+
+func (p *reentrantNodesCloudProvider) NodeGroupForNode(ctx context.Context, node *apiv1.Node) (cloudprovider.NodeGroup, error) {
+	ng, err := p.CloudProvider.NodeGroupForNode(ctx, node)
+	if err != nil || ng == nil {
+		return ng, err
+	}
+	return &reentrantNodesNodeGroup{NodeGroup: ng, onNodes: p.onNodes}, nil
+}
+
+type reentrantNodesNodeGroup struct {
+	cloudprovider.NodeGroup
+	onNodes func(cloudprovider.NodeGroup)
+}
+
+func (ng *reentrantNodesNodeGroup) Nodes(ctx context.Context) ([]cloudprovider.Instance, error) {
+	if ng.onNodes != nil {
+		ng.onNodes(ng)
+	}
+	return ng.NodeGroup.Nodes(ctx)
+}
+
+// TestStaticAutoscalerRunOnceNodeGroupNodesCallsScaleUpTime verifies that calling
+// ClusterStateRegistry.NodeGroupScaleUpTime from inside NodeGroup.Nodes() during RunOnce
+// completes without deadlock or data race.
+func TestStaticAutoscalerRunOnceNodeGroupNodesCallsScaleUpTime(t *testing.T) {
+	now := time.Now()
+	scaleUpTime := now.Add(-30 * time.Second)
+	n1 := BuildTestNode("n1", 1000, 1000)
+	SetNodeReadyState(n1, true, now.Add(-2*time.Minute))
+	nodes := []*apiv1.Node{n1}
+
+	baseProvider := testprovider.NewTestCloudProviderBuilder().Build()
+	baseProvider.AddNodeGroup("ng1", 1, 10, 2)
+	baseProvider.AddNode("ng1", n1)
+	ng1 := baseProvider.GetNodeGroup("ng1")
+
+	var csr *clusterstate.ClusterStateRegistry
+	var nodesCalls atomic.Int32
+	var gotScaleUpTime atomic.Int64
+	var scaleUpTimeErr atomic.Value
+
+	provider := &reentrantNodesCloudProvider{
+		CloudProvider: baseProvider,
+		onNodes: func(ng cloudprovider.NodeGroup) {
+			nodesCalls.Add(1)
+			ts, err := csr.NodeGroupScaleUpTime(ng)
+			if err != nil {
+				scaleUpTimeErr.Store(err)
+				return
+			}
+			gotScaleUpTime.Store(ts.UnixNano())
+		},
+	}
+
+	daemonSetLister, err := kubernetes.NewTestDaemonSetLister(nil)
+	assert.NoError(t, err)
+	listers := kubernetes.NewListerRegistry(
+		kubernetes.NewTestNodeLister(nodes),
+		kubernetes.NewTestNodeLister(nodes),
+		kubernetes.NewTestPodLister(nil),
+		kubernetes.NewTestPodDisruptionBudgetLister(nil),
+		daemonSetLister,
+		nil, nil, nil, nil,
+	)
+
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 5 * time.Minute
+	callbacks := newStaticAutoscalerProcessorCallbacks()
+	processors, templateRegistry := processorstest.NewTestProcessors(opts)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, listers, provider, callbacks, nil, templateRegistry)
+	assert.NoError(t, err)
+
+	csr = clusterstate.NewNotifiedClusterStateRegistry(
+		provider,
+		autoscalingCtx.LogRecorder,
+		NewBackoff(),
+		processors.NodeGroupConfigProcessor,
+		templateRegistry,
+		clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker),
+		clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier),
+	)
+	sdPlanner, sdActuator := newScaleDownPlannerAndActuator(&autoscalingCtx, processors, csr, nil)
+	autoscalingCtx.ScaleDownActuator = sdActuator
+	callbacks.scaleDownPlanner = sdPlanner
+
+	autoscaler := &StaticAutoscaler{
+		AutoscalingContext:   &autoscalingCtx,
+		clusterStateRegistry: csr,
+		clusterObserver:      csr.Observer(),
+		scaleUpTracker:       csr.ScaleUpTracker(),
+		sizeChecker:          csr.SizeChecker(),
+		healthEvaluator:      csr.HealthEvaluator(),
+		upcomingInjector:     csr.UpcomingInjector(),
+		statusReporter:       csr.StatusReporter(),
+		scaleDownPlanner:     sdPlanner,
+		scaleDownActuator:    sdActuator,
+		processors:           processors,
+		loopStartNotifier:    loopstart.NewObserversList(nil),
+		processorCallbacks:   callbacks,
+		initialized:          true,
+	}
+
+	csr.RegisterScaleUp(context.Background(), ng1, 1, scaleUpTime)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- autoscaler.RunOnce(context.Background(), now)
+	}()
+
+	select {
+	case runErr := <-done:
+		assert.NoError(t, runErr)
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock calling NodeGroupScaleUpTime from inside NodeGroup.Nodes() during RunOnce")
+	}
+
+	assert.GreaterOrEqual(t, nodesCalls.Load(), int32(1), "expected NodeGroup.Nodes() to be invoked during RunOnce")
+	assert.Nil(t, scaleUpTimeErr.Load(), "expected NodeGroupScaleUpTime to succeed")
+	assert.Equal(t, scaleUpTime.UnixNano(), gotScaleUpTime.Load())
+}
+
+// TestStaticAutoscalerRunOnceConcurrentGetStatus verifies that calling GetStatus concurrently
+// in a background goroutine while RunOnce executes repeatedly completes without deadlock or data race.
+func TestStaticAutoscalerRunOnceConcurrentGetStatus(t *testing.T) {
+	now := time.Now()
+	n1 := BuildTestNode("n1", 1000, 1000)
+	SetNodeReadyState(n1, true, now.Add(-2*time.Minute))
+	nodes := []*apiv1.Node{n1}
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 1, 10, 1)
+	provider.AddNode("ng1", n1)
+
+	daemonSetLister, err := kubernetes.NewTestDaemonSetLister(nil)
+	assert.NoError(t, err)
+	listers := kubernetes.NewListerRegistry(
+		kubernetes.NewTestNodeLister(nodes),
+		kubernetes.NewTestNodeLister(nodes),
+		kubernetes.NewTestPodLister(nil),
+		kubernetes.NewTestPodDisruptionBudgetLister(nil),
+		daemonSetLister,
+		nil, nil, nil, nil,
+	)
+
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 5 * time.Minute
+	opts.WriteStatusConfigMap = true
+	callbacks := newStaticAutoscalerProcessorCallbacks()
+	processors, templateRegistry := processorstest.NewTestProcessors(opts)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, listers, provider, callbacks, nil, templateRegistry)
+	assert.NoError(t, err)
+
+	csr := clusterstate.NewNotifiedClusterStateRegistry(
+		provider,
+		autoscalingCtx.LogRecorder,
+		NewBackoff(),
+		processors.NodeGroupConfigProcessor,
+		templateRegistry,
+		clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker),
+		clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier),
+	)
+	sdPlanner, sdActuator := newScaleDownPlannerAndActuator(&autoscalingCtx, processors, csr, nil)
+	autoscalingCtx.ScaleDownActuator = sdActuator
+	callbacks.scaleDownPlanner = sdPlanner
+
+	autoscaler := &StaticAutoscaler{
+		AutoscalingContext:   &autoscalingCtx,
+		clusterStateRegistry: csr,
+		clusterObserver:      csr.Observer(),
+		scaleUpTracker:       csr.ScaleUpTracker(),
+		sizeChecker:          csr.SizeChecker(),
+		healthEvaluator:      csr.HealthEvaluator(),
+		upcomingInjector:     csr.UpcomingInjector(),
+		statusReporter:       csr.StatusReporter(),
+		scaleDownPlanner:     sdPlanner,
+		scaleDownActuator:    sdActuator,
+		processors:           processors,
+		loopStartNotifier:    loopstart.NewObserversList(nil),
+		processorCallbacks:   callbacks,
+		initialized:          true,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var readerWG sync.WaitGroup
+	var statusReads atomic.Int32
+	for range 2 {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for ctx.Err() == nil {
+				st := csr.GetStatus(ctx, now)
+				if st != nil {
+					statusReads.Add(1)
+				}
+			}
+		}()
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		for i := range 10 {
+			if runErr := autoscaler.RunOnce(context.Background(), now.Add(time.Duration(i)*time.Second)); runErr != nil {
+				done <- runErr
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case runErr := <-done:
+		cancel()
+		readerWG.Wait()
+		assert.NoError(t, runErr)
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatal("deadlock calling GetStatus concurrently with RunOnce")
+	}
+
+	assert.Greater(t, statusReads.Load(), int32(0), "expected background GetStatus calls to succeed")
 }

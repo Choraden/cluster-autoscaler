@@ -3018,3 +3018,27 @@ func TestNilLogRecorderDoesNotPanicOnScaleUpTimeout(t *testing.T) {
 	})
 	assert.False(t, csr.HasNodeGroupStartedScaleUp("ng1"))
 }
+
+func TestComponentAccessors(t *testing.T) {
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	csr := NewClusterStateRegistry(
+		provider,
+		nil,
+		newBackoff(),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: time.Minute}),
+		&emptyTemplateNodeInfoRegistry{},
+	)
+
+	assert.NotNil(t, csr.Observer())
+	assert.Same(t, csr.observer, csr.Observer())
+	assert.NotNil(t, csr.ScaleUpTracker())
+	assert.Same(t, csr.scaleUpTracker, csr.ScaleUpTracker())
+	assert.NotNil(t, csr.SizeChecker())
+	assert.Same(t, csr.sizeChecker, csr.SizeChecker())
+	assert.NotNil(t, csr.HealthEvaluator())
+	assert.Same(t, csr.healthEvaluator, csr.HealthEvaluator())
+	assert.NotNil(t, csr.UpcomingInjector())
+	assert.Same(t, csr.upcomingInjector, csr.UpcomingInjector())
+	assert.NotNil(t, csr.StatusReporter())
+	assert.Same(t, csr.statusReporter, csr.StatusReporter())
+}

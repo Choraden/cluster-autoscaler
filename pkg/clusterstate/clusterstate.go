@@ -19,7 +19,6 @@ package clusterstate
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -87,9 +86,8 @@ type NodeInstancesCache = observer.NodeInstancesCache
 
 var _ NodeInstancesCache = (*utils.CloudProviderNodeInstancesCache)(nil)
 
-// ClusterStateRegistry is a structure to keep track the current state of the cluster.
+// ClusterStateRegistry is a thin lock-free facade over the cluster state subcomponents.
 type ClusterStateRegistry struct {
-	sync.Mutex
 	observer                 *observer.ClusterObserver
 	scaleUpTracker           *scaleup.Tracker
 	healthEvaluator          *health.Evaluator
@@ -251,6 +249,36 @@ func (csr *ClusterStateRegistry) Stop() {
 	csr.observer.Stop()
 }
 
+// Observer returns the underlying ClusterObserver.
+func (csr *ClusterStateRegistry) Observer() *observer.ClusterObserver {
+	return csr.observer
+}
+
+// ScaleUpTracker returns the underlying scaleup.Tracker.
+func (csr *ClusterStateRegistry) ScaleUpTracker() *scaleup.Tracker {
+	return csr.scaleUpTracker
+}
+
+// SizeChecker returns the underlying sizecheck.Checker.
+func (csr *ClusterStateRegistry) SizeChecker() *sizecheck.Checker {
+	return csr.sizeChecker
+}
+
+// HealthEvaluator returns the underlying health.Evaluator.
+func (csr *ClusterStateRegistry) HealthEvaluator() *health.Evaluator {
+	return csr.healthEvaluator
+}
+
+// UpcomingInjector returns the underlying upcoming.Injector.
+func (csr *ClusterStateRegistry) UpcomingInjector() *upcoming.Injector {
+	return csr.upcomingInjector
+}
+
+// StatusReporter returns the underlying status.Reporter.
+func (csr *ClusterStateRegistry) StatusReporter() *status.Reporter {
+	return csr.statusReporter
+}
+
 func (csr *ClusterStateRegistry) latestObservation() *observer.Observation {
 	if csr.observer == nil {
 		return nil
@@ -264,7 +292,8 @@ func (csr *ClusterStateRegistry) RegisterScaleUp(ctx context.Context, nodeGroup 
 }
 
 // MaxNodeProvisionTime returns MaxNodeProvisionTime value that should be used for the given NodeGroup.
-// TODO(BigDarkClown): remove this method entirely, it is a redundant wrapper
+//
+// Deprecated: Use NodeGroupConfigProcessor.GetMaxNodeProvisionTime directly.
 func (csr *ClusterStateRegistry) MaxNodeProvisionTime(ctx context.Context, nodeGroup cloudprovider.NodeGroup) (time.Duration, error) {
 	return csr.nodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
 }
@@ -330,7 +359,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 
 	csr.sizeChecker.Update(ctx, obs, currentTime)
 
-	// Notify outside the ClusterStateRegistry lock, because observers may take their own locks.
+	// Notify observers outside any component lock, because observers may take their own locks.
 	for _, f := range reconcileRes.FailedScaleUps {
 		csr.scaleStateNotifier.RegisterFailedScaleUp(ctx, f.NodeGroup, f.Delta, f.ErrorInfo, currentTime)
 	}

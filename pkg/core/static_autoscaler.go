@@ -22,14 +22,19 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"k8s.io/utils/integer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/health"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
+	csscaleup "sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleup"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/sizecheck"
+	csstatus "sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/status"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/upcoming"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
 	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
@@ -99,6 +104,12 @@ type StaticAutoscaler struct {
 	*ca_context.AutoscalingContext
 	// ClusterState for maintaining the state of cluster nodes.
 	clusterStateRegistry       *clusterstate.ClusterStateRegistry
+	clusterObserver            *observer.ClusterObserver
+	scaleUpTracker             *csscaleup.Tracker
+	sizeChecker                *sizecheck.Checker
+	healthEvaluator            *health.Evaluator
+	upcomingInjector           *upcoming.Injector
+	statusReporter             *csstatus.Reporter
 	lastScaleUpTime            time.Time
 	lastScaleDownDeleteTime    time.Time
 	lastScaleDownFailTime      time.Time
@@ -241,9 +252,57 @@ func NewStaticAutoscaler(
 		loopStartNotifier:          loopstart.NewObserversList(loopStartObservers),
 		processorCallbacks:         processorCallbacks,
 		clusterStateRegistry:       clusterStateRegistry,
+		clusterObserver:            clusterStateRegistry.Observer(),
+		scaleUpTracker:             clusterStateRegistry.ScaleUpTracker(),
+		sizeChecker:                clusterStateRegistry.SizeChecker(),
+		healthEvaluator:            clusterStateRegistry.HealthEvaluator(),
+		upcomingInjector:           clusterStateRegistry.UpcomingInjector(),
+		statusReporter:             clusterStateRegistry.StatusReporter(),
 		taintConfig:                taintConfig,
 		capacityBufferPodsRegistry: capacityBufferPodsRegistry,
 	}
+}
+
+func (a *StaticAutoscaler) getObserver() *observer.ClusterObserver {
+	if a.clusterObserver != nil {
+		return a.clusterObserver
+	}
+	return a.clusterStateRegistry.Observer()
+}
+
+func (a *StaticAutoscaler) getScaleUpTracker() *csscaleup.Tracker {
+	if a.scaleUpTracker != nil {
+		return a.scaleUpTracker
+	}
+	return a.clusterStateRegistry.ScaleUpTracker()
+}
+
+func (a *StaticAutoscaler) getSizeChecker() *sizecheck.Checker {
+	if a.sizeChecker != nil {
+		return a.sizeChecker
+	}
+	return a.clusterStateRegistry.SizeChecker()
+}
+
+func (a *StaticAutoscaler) getHealthEvaluator() *health.Evaluator {
+	if a.healthEvaluator != nil {
+		return a.healthEvaluator
+	}
+	return a.clusterStateRegistry.HealthEvaluator()
+}
+
+func (a *StaticAutoscaler) getUpcomingInjector() *upcoming.Injector {
+	if a.upcomingInjector != nil {
+		return a.upcomingInjector
+	}
+	return a.clusterStateRegistry.UpcomingInjector()
+}
+
+func (a *StaticAutoscaler) getStatusReporter() *csstatus.Reporter {
+	if a.statusReporter != nil {
+		return a.statusReporter
+	}
+	return a.clusterStateRegistry.StatusReporter()
 }
 
 // LastScaleUpTime returns last scale up time
@@ -319,6 +378,7 @@ type loopState struct {
 	podsBySchedulability     kube_util.PodsBySchedulability
 	unschedulablePodsToHelp  []*apiv1.Pod
 	scaleDownActuationStatus scaledown.ActuationStatus
+	observation              *observer.Observation
 	currentTime              time.Time
 }
 
@@ -351,7 +411,7 @@ func (a *StaticAutoscaler) RunOnce(ctx context.Context, currentTime time.Time) c
 		a.statusUpdate(ctx, state)
 	}()
 
-	abort, err = a.reconcileCluster(ctx, state.currentTime)
+	abort, err = a.reconcileCluster(ctx, state)
 	if err != nil {
 		return err
 	}
@@ -442,7 +502,9 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 	err = a.CloudProvider.Refresh(ctx)
 	if a.AsyncNodeGroupsEnabled {
 		// Some node groups might have been created asynchronously, without registering in CSR.
-		a.clusterStateRegistry.Recalculate(ctx)
+		if _, refreshErr := a.getObserver().RefreshTargetSizes(ctx); refreshErr != nil {
+			logger.Info("Failed to get target sizes, when trying to recalculate cluster state", "err", refreshErr)
+		}
 	}
 	metrics.UpdateDurationFromStart(ctx, metrics.CloudProviderRefresh, refreshStart)
 	if err != nil {
@@ -484,7 +546,8 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 
 	a.DebuggingSnapshotter.SetTemplateNodes(ctx, autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos())
 
-	if typedErr := a.updateClusterState(ctx, allNodes, state.currentTime); typedErr != nil {
+	obs, typedErr := a.observeClusterState(ctx, allNodes, state.currentTime)
+	if typedErr != nil {
 		logger.Error(typedErr, "Failed to update cluster state")
 		return false, typedErr
 	}
@@ -495,20 +558,33 @@ func (a *StaticAutoscaler) initializeLoopState(ctx context.Context, state *loopS
 	state.daemonsets = daemonsets
 	state.podsBySchedulability = podsBySchedulability
 	state.scaleDownActuationStatus = scaleDownActuationStatus
+	state.observation = obs
 
 	return false, nil
 }
 
-// reconcileCluster reconciles the cluster with the cloud provider (removes old unregistered
-// nodes, deletes nodes created with errors, fixes node group sizes) and checks whether the cluster is
-// healthy enough for autoscaling. It returns true if the current iteration should be aborted.
-func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, currentTime time.Time) (bool, caerrors.AutoscalerError) {
+// reconcileCluster reconciles the cluster with the cloud provider (removes stale backoff data,
+// reconciles scale-up requests, updates size integrity, removes old unregistered nodes, deletes
+// nodes created with errors, fixes node group sizes) and checks whether the cluster is healthy
+// enough for autoscaling. It returns true if the current iteration should be aborted.
+func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, state *loopState) (bool, caerrors.AutoscalerError) {
 	logger := klog.FromContext(ctx)
 	autoscalingCtx := a.AutoscalingContext
+	currentTime := state.currentTime
+
+	a.getHealthEvaluator().RemoveStaleBackoffData(currentTime)
+	reconcileRes := a.getScaleUpTracker().Reconcile(ctx, state.observation, currentTime)
+	a.getScaleUpTracker().ExecuteReverts(ctx, reconcileRes)
+	if a.processors != nil && a.processors.ScaleStateNotifier != nil {
+		for _, f := range reconcileRes.FailedScaleUps {
+			a.processors.ScaleStateNotifier.RegisterFailedScaleUp(ctx, f.NodeGroup, f.Delta, f.ErrorInfo, currentTime)
+		}
+	}
+	a.getSizeChecker().Update(ctx, state.observation, currentTime)
 
 	// Check if there are any nodes that failed to register in Kubernetes
 	// master.
-	unregisteredNodes := a.clusterStateRegistry.GetUnregisteredNodes()
+	unregisteredNodes := a.getObserver().Latest().UnregisteredNodesList()
 	if len(unregisteredNodes) > 0 {
 		logger.V(1).Info("unregistered nodes present", "unregisteredNodesCount", len(unregisteredNodes))
 		removedAny, err := a.removeOldUnregisteredNodes(ctx, unregisteredNodes,
@@ -522,7 +598,7 @@ func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, currentTime tim
 		}
 	}
 
-	if !a.clusterStateRegistry.IsClusterHealthy() {
+	if !a.getHealthEvaluator().IsClusterHealthy(state.observation) {
 		logger.Info("Cluster is not ready for autoscaling")
 		a.scaleDownPlanner.CleanUpUnneededNodes(ctx)
 		autoscalingCtx.LogRecorder.Eventf(apiv1.EventTypeWarning, "ClusterUnhealthy", "Cluster is unhealthy")
@@ -530,11 +606,16 @@ func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, currentTime tim
 	}
 
 	a.deleteCreatedNodesWithErrors(ctx)
+	state.observation = a.getObserver().Latest()
 
 	// Check if there has been a constant difference between the number of nodes in k8s and
 	// the number of nodes on the cloud provider side.
 	// TODO: andrewskim - add protection for ready AWS nodes.
-	fixedSomething, err := fixNodeGroupSize(ctx, autoscalingCtx, a.clusterStateRegistry, currentTime)
+	fixedSomething, err := a.getSizeChecker().FixSizes(ctx, sizecheck.FixSizesRequest{
+		Observation:       state.observation,
+		CurrentTime:       currentTime,
+		NodeGroupDefaults: a.NodeGroupDefaults,
+	})
 	if err != nil {
 		logger.Error(err, "Failed to fix node group sizes")
 		return false, caerrors.ToAutoscalerError(caerrors.CloudProviderError, err)
@@ -555,40 +636,17 @@ func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, currentTime tim
 func (a *StaticAutoscaler) handleUpcomingNodes(ctx context.Context, state *loopState) caerrors.AutoscalerError {
 	logger := klog.FromContext(ctx)
 
-	// Upcoming nodes are recently created nodes that haven't registered in the cluster yet, or haven't become ready yet.
-	upcomingCounts, registeredUpcoming := a.clusterStateRegistry.GetUpcomingNodes(ctx)
-	// For each upcoming node we inject a placeholder node faked to appear ready into the cluster snapshot, so that we can pack unschedulable pods on
-	// them and not trigger another scale-up.
-	// The fake nodes are intentionally not added to the all nodes list, so that they are not considered as candidates for scale-down (which
-	// doesn't make sense as they're not real).
 	templateNodeInfos := a.TemplateNodeInfoRegistry.GetNodeInfos()
-	upcomingNodes, err := a.addUpcomingNodesToClusterSnapshot(ctx, upcomingCounts, templateNodeInfos, "upcoming-%d")
+	res, err := a.getUpcomingInjector().Inject(ctx, a.ClusterSnapshot, upcoming.InjectRequest{
+		Observation:       state.observation,
+		AllNodes:          state.allNodes,
+		TemplateNodeInfos: templateNodeInfos,
+		Now:               state.currentTime,
+	})
 	if err != nil {
-		logger.Error(err, "Failed adding upcoming nodes to cluster snapshot")
 		return caerrors.ToAutoscalerError(caerrors.InternalError, err)
 	}
-	logger.V(4).Info("Upcoming nodes", "nodesCount", len(upcomingNodes))
-	// Some upcoming nodes can already be registered in the cluster, but not yet ready - we still inject replacements for them above. The actual registered nodes
-	// have to be filtered out of the all nodes list so that scale-down can't consider them as candidates. Otherwise, with aggressive scale-down settings, we
-	// could be removing the nodes before they have a chance to first become ready (the duration of which should be unrelated to the scale-down settings).
-	var allRegisteredUpcoming []string
-	for _, ngRegisteredUpcoming := range registeredUpcoming {
-		allRegisteredUpcoming = append(allRegisteredUpcoming, ngRegisteredUpcoming...)
-	}
-	state.allNodes = subtractNodesByName(state.allNodes, allRegisteredUpcoming)
-	// Remove the nodes from the snapshot as well so that the state is consistent.
-	for _, notStartedNodeName := range allRegisteredUpcoming {
-		err := a.ClusterSnapshot.RemoveNodeInfo(ctx, notStartedNodeName)
-		if err != nil {
-			logger.Error(err, "Failed to remove NotStarted node from cluster snapshot", "notStartedNode", notStartedNodeName)
-
-			// ErrNodeNotFound shouldn't happen (so it needs to be logged above if it does), but what we care about here is that the
-			// node is not in the snapshot - so we don't have to error out in that case.
-			if !errors.Is(err, clustersnapshot.ErrNodeNotFound) {
-				return caerrors.ToAutoscalerError(caerrors.InternalError, err)
-			}
-		}
-	}
+	state.allNodes = res.FilteredAllNodes
 	state.allNodeInfos, err = a.ClusterSnapshot.ListNodeInfos()
 	if err != nil {
 		logger.Error(err, "Unable to fetch ClusterNode List for Debugging Snapshot")
@@ -688,7 +746,7 @@ func (a *StaticAutoscaler) statusUpdate(ctx context.Context, state *loopState) {
 
 	// Update status information when the loop is done (regardless of reason)
 	if autoscalingCtx.WriteStatusConfigMap {
-		status := a.clusterStateRegistry.GetStatus(ctx, state.currentTime)
+		status := a.getStatusReporter().BuildStatus(ctx, a.getObserver().Latest(), state.currentTime)
 		// WriteStatusConfigMap logs a failed write, and the status is written again in the next loop.
 		_, _ = utils.WriteStatusConfigMap(ctx, autoscalingCtx.ClientSet, autoscalingCtx.ConfigNamespace,
 			*status, a.LogRecorder, a.StatusConfigMapName, state.currentTime)
@@ -1011,7 +1069,9 @@ func (a *StaticAutoscaler) scaleDown(ctx context.Context, state *loopState) caer
 
 		if scaleDownStatus.Result == scaledownstatus.ScaleDownNodeDeleteStarted {
 			a.lastScaleDownDeleteTime = state.currentTime
-			a.clusterStateRegistry.Recalculate(ctx)
+			if _, err := a.getObserver().RefreshTargetSizes(ctx); err != nil {
+				logger.Info("Failed to get target sizes, when trying to recalculate cluster state", "err", err)
+			}
 		}
 		a.updateSoftDeletionTaints(ctx, state.allNodes)
 		if typedErr != nil {
@@ -1023,89 +1083,27 @@ func (a *StaticAutoscaler) scaleDown(ctx context.Context, state *loopState) caer
 	return nil
 }
 
-// addUpcomingNodesToClusterSnapshot generates upcoming node infos based on upcomingCounts and adds them to the ClusterSnapshot.
-func (a *StaticAutoscaler) addUpcomingNodesToClusterSnapshot(
-	ctx context.Context,
-	upcomingCounts map[string]int,
-	templateNodeInfos map[string]*framework.NodeInfo,
-	suffixFmt string,
-) ([]*apiv1.Node, error) {
-	logger := klog.FromContext(ctx)
-	upcomingNodeInfosPerNg, err := getUpcomingNodeInfos(ctx, upcomingCounts, templateNodeInfos, suffixFmt)
-	if err != nil {
-		return nil, err
-	}
-
-	nodeGroups := a.nodeGroupsById(ctx)
-	upcomingNodeGroups := make(map[string]int)
-	upcomingNodesFromUpcomingNodeGroups := 0
-	var newNodes []*apiv1.Node
-
-	for nodeGroupName, upcomingNodeInfos := range upcomingNodeInfosPerNg {
-		nodeGroup := nodeGroups[nodeGroupName]
-		if nodeGroup == nil {
-			return nil, fmt.Errorf("failed to find node group: %s", nodeGroupName)
-		}
-		for i, upcomingNodeInfo := range upcomingNodeInfos {
-			if err := a.ClusterSnapshot.AddNodeInfo(upcomingNodeInfo); err != nil {
-				return nil, fmt.Errorf("failed to add upcoming %d/%d node %q from node group %q to cluster snapshot: %w", i+1, len(upcomingNodeInfos), upcomingNodeInfo.Node().Name, nodeGroupName, err)
-			}
-			newNodes = append(newNodes, upcomingNodeInfo.Node())
-		}
-		if a.processors.AsyncNodeGroupStateChecker.IsUpcoming(nodeGroup) {
-			upcomingNodesFromUpcomingNodeGroups += len(upcomingNodeInfos)
-			upcomingNodeGroups[nodeGroup.Id()] += len(upcomingNodeInfos)
-		}
-	}
-	if len(upcomingNodeGroups) > 0 {
-		logger.Info("Injecting upcoming node groups upcoming nodes", "nodeGroupsCount", len(upcomingNodeGroups), "nodes", upcomingNodesFromUpcomingNodeGroups, "nodeGroups", upcomingNodeGroups)
-	}
-	return newNodes, nil
-}
-
 // addLatestScaleUpResultsToClusterSnapshot updates the ClusterSnapshot with upcoming nodes created in the latest scale up to prepare the state for the next scale up:
 //   - adds upcoming nodeInfos from the latest scale up to ClusterSnapshot
 //   - schedules the Pods that triggered the scale up on the latest nodeInfos
 //   - returns the new nodes
 func (a *StaticAutoscaler) addLatestScaleUpResultsToClusterSnapshot(ctx context.Context, idx int, scaleUpStatus *status.ScaleUpStatus, handledPods []*apiv1.Pod, templateNodeInfos map[string]*framework.NodeInfo) ([]*apiv1.Node, error) {
-	logger := klog.FromContext(ctx)
-	salvoSuffix := fmt.Sprintf("salvo-%d", idx)
-	upcomingCounts := make(map[string]int)
-
+	upcomingCounts := make(map[string]int, len(scaleUpStatus.ScaleUpInfos))
 	for _, suInfo := range scaleUpStatus.ScaleUpInfos {
 		nodesToInject := suInfo.NewSize - suInfo.CurrentSize
 		if nodesToInject <= 0 {
 			return nil, fmt.Errorf("scale up salvo %d contains scale up info for node group %q with non-positive number of nodes to inject: %d. Current size: %d, new size: %d", idx, suInfo.Group.Id(), nodesToInject, suInfo.CurrentSize, suInfo.NewSize)
 		}
-
-		if _, ok := templateNodeInfos[suInfo.Group.Id()]; !ok {
-			return nil, fmt.Errorf("failed to find template node info for node group %q", suInfo.Group.Id())
-		}
 		upcomingCounts[suInfo.Group.Id()] += nodesToInject
 	}
 
-	newNodes, err := a.addUpcomingNodesToClusterSnapshot(ctx, upcomingCounts, templateNodeInfos, "%d-"+salvoSuffix)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get upcoming node infos for salvo %d: %v", idx, err)
-	}
-
-	for _, pod := range handledPods {
-		nodeName, err := a.ClusterSnapshot.SchedulePodOnAnyNodeMatching(pod, clustersnapshot.SchedulingOptions{
-			IsNodeAcceptable: func(nodeInfo *framework.NodeInfo) bool {
-				return strings.HasSuffix(nodeInfo.Node().Name, salvoSuffix)
-			},
-		})
-		if err != nil {
-			nodeGroupIds := []string{}
-			for _, suInfo := range scaleUpStatus.ScaleUpInfos {
-				nodeGroupIds = append(nodeGroupIds, suInfo.Group.Id())
-			}
-			return nil, fmt.Errorf("failed cluster snapshot update: couldn't schedule triggering pod %s on any of the nodes from scaled up node group(s) %v: %v", pod.Name, nodeGroupIds, err)
-		}
-		logger.V(5).Info("Updated cluster snapshot: scheduled pod on node", "pod", klog.KObj(pod), "nodeName", nodeName)
-	}
-
-	return newNodes, nil
+	return a.getUpcomingInjector().InjectSalvo(ctx, a.ClusterSnapshot, upcoming.SalvoInjectRequest{
+		SalvoIndex:        idx,
+		Counts:            upcomingCounts,
+		HandledPods:       handledPods,
+		TemplateNodeInfos: templateNodeInfos,
+		NodeGroupsByID:    a.nodeGroupsById(ctx),
+	})
 }
 
 func (a *StaticAutoscaler) isScaleDownInCooldown(currentTime time.Time) bool {
@@ -1118,43 +1116,6 @@ func (a *StaticAutoscaler) isScaleDownInCooldown(currentTime time.Time) bool {
 		a.lastScaleUpTime.Add(a.ScaleDownDelayAfterAdd).After(currentTime) ||
 		a.lastScaleDownFailTime.Add(a.ScaleDownDelayAfterFailure).After(currentTime) ||
 		a.lastScaleDownDeleteTime.Add(a.ScaleDownDelayAfterDelete).After(currentTime)
-}
-
-// Sets the target size of node groups to the current number of nodes in them
-// if the difference was constant for a prolonged time. Returns true if managed
-// to fix something.
-func fixNodeGroupSize(ctx context.Context, autoscalingCtx *ca_context.AutoscalingContext, clusterStateRegistry *clusterstate.ClusterStateRegistry, currentTime time.Time) (bool, error) {
-	logger := klog.FromContext(ctx)
-	fixed := false
-	for _, nodeGroup := range autoscalingCtx.CloudProvider.NodeGroups(ctx) {
-		incorrectSize := clusterStateRegistry.GetIncorrectNodeGroupSize(nodeGroup.Id())
-		if incorrectSize == nil {
-			continue
-		}
-		maxNodeProvisionTime, err := clusterStateRegistry.MaxNodeProvisionTime(ctx, nodeGroup)
-		if err != nil {
-			return false, fmt.Errorf("failed to retrieve maxNodeProvisionTime for nodeGroup %s", nodeGroup.Id())
-		}
-		if incorrectSize.FirstObserved.Add(maxNodeProvisionTime).Before(currentTime) {
-			opts, err := nodeGroup.GetOptions(ctx, autoscalingCtx.NodeGroupDefaults)
-			if err != nil && err != cloudprovider.ErrNotImplemented {
-				return false, fmt.Errorf("failed to get options for nodeGroup %s: %v", nodeGroup.Id(), err)
-			}
-			if opts != nil && opts.ZeroOrMaxNodeScaling {
-				logger.Info("Skipping fixing node group size for ZeroOrMaxNodeScaling node group", "nodeGroupId", nodeGroup.Id())
-				continue
-			}
-			delta := incorrectSize.CurrentSize - incorrectSize.ExpectedSize
-			if delta < 0 {
-				logger.Info("Decreasing size", "nodeGroupId", nodeGroup.Id(), "targetSize", incorrectSize.ExpectedSize, "size", incorrectSize.CurrentSize, "delta", delta)
-				if err := nodeGroup.DecreaseTargetSize(ctx, delta); err != nil {
-					return fixed, fmt.Errorf("failed to decrease %s: %v", nodeGroup.Id(), err)
-				}
-				fixed = true
-			}
-		}
-	}
-	return fixed, nil
 }
 
 // removeOldUnregisteredNodes removes unregistered nodes if needed. Returns true
@@ -1209,7 +1170,7 @@ func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUn
 		} else {
 			err = nodeGroup.DeleteNodes(ctx, nodesToDelete)
 		}
-		csr.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		a.getObserver().InvalidateInstancesCacheEntry(ctx, nodeGroup)
 		// Removing the nodes decreased the node group target size, which could make an active scale-up request look
 		// fulfilled before it times out, so the removal has to be registered as a failed scale-up.
 		csr.RegisterRemovedUnregisteredNodes(ctx, nodeGroup, len(nodesToDelete), currentTime)
@@ -1249,7 +1210,13 @@ func (a *StaticAutoscaler) oldUnregisteredNodes(ctx context.Context, allUnregist
 			continue
 		}
 
-		maxNodeProvisionTime, err := csr.MaxNodeProvisionTime(ctx, nodeGroup)
+		var maxNodeProvisionTime time.Duration
+		if a.processors != nil && a.processors.NodeGroupConfigProcessor != nil {
+			maxNodeProvisionTime, err = a.processors.NodeGroupConfigProcessor.GetMaxNodeProvisionTime(ctx, nodeGroup)
+		} else {
+			//nolint:staticcheck // SA1019: fallback when processors is nil in unit tests
+			maxNodeProvisionTime, err = csr.MaxNodeProvisionTime(ctx, nodeGroup)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to retrieve maxNodeProvisionTime for node %s in nodeGroup %s", unregisteredNode.Node.Name, nodeGroup.Id())
 		}
@@ -1276,7 +1243,7 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 	// TODO[lukaszos] Consider adding logic to not retry delete every loop iteration
 	logger := klog.FromContext(ctx)
 	nodeGroups := a.nodeGroupsById(ctx)
-	nodesToDeleteByNodeGroupId := a.clusterStateRegistry.GetCreatedNodesWithErrors()
+	nodesToDeleteByNodeGroupId := a.getObserver().Latest().CreatedNodesWithErrors()
 
 	deletedAny := false
 
@@ -1303,14 +1270,16 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionFailed)
 		} else if len(nodesToDelete) > 0 {
 			deletedAny = true
-			a.clusterStateRegistry.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+			a.getObserver().InvalidateInstancesCacheEntry(ctx, nodeGroup)
 			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionSucceeded)
 		}
 	}
 
 	if deletedAny {
 		logger.Info("Some nodes that failed to create were removed, recalculating cluster state.")
-		a.clusterStateRegistry.Recalculate(ctx)
+		if _, err := a.getObserver().RefreshTargetSizes(ctx); err != nil {
+			logger.Info("Failed to get target sizes, when trying to recalculate cluster state", "err", err)
+		}
 	}
 }
 
@@ -1448,17 +1417,18 @@ func filterNodesFromSelectedGroups(ctx context.Context, cp cloudprovider.CloudPr
 	return filtered
 }
 
-func (a *StaticAutoscaler) updateClusterState(ctx context.Context, allNodes []*apiv1.Node, currentTime time.Time) caerrors.AutoscalerError {
+func (a *StaticAutoscaler) observeClusterState(ctx context.Context, allNodes []*apiv1.Node, currentTime time.Time) (*observer.Observation, caerrors.AutoscalerError) {
 	logger := klog.FromContext(ctx)
-	err := a.clusterStateRegistry.UpdateNodes(ctx, allNodes, currentTime)
+	obs := a.getObserver()
+	scalingUpIDs := a.getScaleUpTracker().ScalingUpNodeGroups(ctx, obs.Latest())
+	observation, err := obs.Observe(ctx, allNodes, currentTime, observer.WithInvalidateCacheForGroups(scalingUpIDs.UnsortedList()...))
 	if err != nil {
 		logger.Error(err, "Failed to update node registry")
 		a.scaleDownPlanner.CleanUpUnneededNodes(ctx)
-		return caerrors.ToAutoscalerError(caerrors.CloudProviderError, err)
+		return nil, caerrors.ToAutoscalerError(caerrors.CloudProviderError, err)
 	}
-	core_utils.UpdateClusterStateMetrics(a.clusterStateRegistry)
-
-	return nil
+	a.getStatusReporter().EmitMetrics(observation)
+	return observation, nil
 }
 
 func (a *StaticAutoscaler) reportTaintsCount(nodes []*apiv1.Node) {
@@ -1474,37 +1444,6 @@ func allPodsAreNew(pods []*apiv1.Pod, currentTime time.Time) bool {
 	}
 	found, oldest := core_utils.GetOldestCreateTimeWithGpu(pods)
 	return found && oldest.Add(unschedulablePodWithGpuTimeBuffer).After(currentTime)
-}
-
-func getUpcomingNodeInfos(ctx context.Context, upcomingCounts map[string]int, nodeInfos map[string]*framework.NodeInfo, suffixFmt string) (map[string][]*framework.NodeInfo, error) {
-	logger := klog.FromContext(ctx)
-	upcomingNodes := make(map[string][]*framework.NodeInfo)
-	for nodeGroup, numberOfNodes := range upcomingCounts {
-		nodeTemplate, found := nodeInfos[nodeGroup]
-		if !found {
-			logger.Info("Couldn't find template for node group", "nodeGroupId", nodeGroup)
-			continue
-		}
-
-		var nodes []*framework.NodeInfo
-		for i := 0; i < numberOfNodes; i++ {
-			// Ensure new nodes have different names because nodeName
-			// will be used as a map key. Also deep copy pods (daemonsets &
-			// any pods added by cloud provider on template).
-			freshNodeInfo, err := simulator.SanitizedNodeInfo(ctx, nodeTemplate, fmt.Sprintf(suffixFmt, i))
-			if err != nil {
-				return nil, err
-			}
-			if freshNodeInfo.Node().Annotations == nil {
-				freshNodeInfo.Node().Annotations = make(map[string]string)
-			}
-			freshNodeInfo.Node().Annotations[annotations.NodeUpcomingAnnotation] = "true"
-
-			nodes = append(nodes, freshNodeInfo)
-		}
-		upcomingNodes[nodeGroup] = nodes
-	}
-	return upcomingNodes, nil
 }
 
 func calculateCoresMemoryTotal(nodes []*apiv1.Node, timestamp time.Time) (int64, int64) {
