@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleup"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/sizecheck"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/status"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/upcoming"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaledown"
@@ -39,7 +40,6 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/backoff"
 
 	apiv1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	klog "k8s.io/klog/v2"
 )
@@ -47,10 +47,6 @@ import (
 const (
 	// MaxNodeStartupTime is the maximum time from the moment the node is registered to the time the node is ready.
 	MaxNodeStartupTime = observer.MaxNodeStartupTime
-	// maxErrorMessageSize is the maximum size of error messages displayed in config map as the max size of configmap is 1MB.
-	maxErrorMessageSize = 500
-	// messageTrancated is displayed at the end of a trancated message.
-	messageTrancated = "<truncated>"
 )
 
 // ScaleUpRequest contains information about the requested node group scale up.
@@ -94,18 +90,14 @@ var _ NodeInstancesCache = (*utils.CloudProviderNodeInstancesCache)(nil)
 // ClusterStateRegistry is a structure to keep track the current state of the cluster.
 type ClusterStateRegistry struct {
 	sync.Mutex
-	observer                   *observer.ClusterObserver
-	scaleUpTracker             *scaleup.Tracker
-	healthEvaluator            *health.Evaluator
-	upcomingInjector           *upcoming.Injector
-	cloudProvider              cloudprovider.CloudProvider
-	sizeChecker                *sizecheck.Checker
-	candidatesForScaleDown     map[string][]string
-	lastStatus                 *api.ClusterAutoscalerStatus
-	lastScaleDownUpdateTime    time.Time
-	logRecorder                *utils.LogEventRecorder
-	nodeGroupConfigProcessor   nodegroupconfig.NodeGroupConfigProcessor
-	asyncNodeGroupStateChecker asyncnodegroups.AsyncNodeGroupStateChecker
+	observer                 *observer.ClusterObserver
+	scaleUpTracker           *scaleup.Tracker
+	healthEvaluator          *health.Evaluator
+	upcomingInjector         *upcoming.Injector
+	statusReporter           *status.Reporter
+	sizeChecker              *sizecheck.Checker
+	logRecorder              *utils.LogEventRecorder
+	nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor
 
 	// scaleUpFailures contains information about scale-up failures for each node group. It should be
 	// cleared periodically to avoid unnecessary accumulation.
@@ -220,20 +212,23 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		HealthEvaluator: healthEvaluator,
 	}, upcoming.WithAsyncNodeGroupStateChecker(registryOpts.asyncNodeGroupStateChecker))
 
+	statusReporter := status.NewReporter(status.Config{
+		CloudProvider:   cloudProvider,
+		ScaleUpTracker:  scaleUpTracker,
+		HealthEvaluator: healthEvaluator,
+	})
+
 	return &ClusterStateRegistry{
-		observer:                   clusterObserver,
-		scaleUpTracker:             scaleUpTracker,
-		healthEvaluator:            healthEvaluator,
-		upcomingInjector:           upcomingInjector,
-		cloudProvider:              cloudProvider,
-		sizeChecker:                sizeChecker,
-		candidatesForScaleDown:     make(map[string][]string),
-		lastStatus:                 utils.EmptyClusterAutoscalerStatus(),
-		logRecorder:                logRecorder,
-		scaleUpFailures:            registryOpts.scaleUpFailures,
-		nodeGroupConfigProcessor:   nodeGroupConfigProcessor,
-		asyncNodeGroupStateChecker: registryOpts.asyncNodeGroupStateChecker,
-		scaleStateNotifier:         registryOpts.scaleStateNotifier,
+		observer:                 clusterObserver,
+		scaleUpTracker:           scaleUpTracker,
+		healthEvaluator:          healthEvaluator,
+		upcomingInjector:         upcomingInjector,
+		statusReporter:           statusReporter,
+		sizeChecker:              sizeChecker,
+		logRecorder:              logRecorder,
+		scaleUpFailures:          registryOpts.scaleUpFailures,
+		nodeGroupConfigProcessor: nodeGroupConfigProcessor,
+		scaleStateNotifier:       registryOpts.scaleStateNotifier,
 	}
 }
 
@@ -327,8 +322,7 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 		return err
 	}
 
-	metrics.UpdateNodeGroupsCount(obs.AutoscaledNodeGroupsCount, obs.AutoprovisionedNodeGroupsCount)
-	metrics.UpdateNodeGroupTargetSize(obs.AllTargetSizes())
+	csr.statusReporter.EmitMetrics(obs)
 
 	csr.healthEvaluator.RemoveStaleBackoffData(currentTime)
 	reconcileRes := csr.scaleUpTracker.Reconcile(ctx, obs, currentTime)
@@ -405,74 +399,12 @@ func (csr *ClusterStateRegistry) GetUnregisteredNodes() []UnregisteredNode {
 
 // UpdateScaleDownCandidates updates scale down candidates
 func (csr *ClusterStateRegistry) UpdateScaleDownCandidates(ctx context.Context, nodes []*scaledown.UnneededNode, now time.Time) {
-	logger := klog.FromContext(ctx)
-	result := make(map[string][]string)
-	for _, node := range nodes {
-		group, err := csr.cloudProvider.NodeGroupForNode(ctx, node.Node)
-		if err != nil {
-			logger.Info("Failed to get node group for node", "nodeName", node.Node.Name, "err", err)
-			continue
-		}
-		if group == nil {
-			continue
-		}
-		result[group.Id()] = append(result[group.Id()], node.Node.Name)
-	}
-	csr.candidatesForScaleDown = result
-	csr.lastScaleDownUpdateTime = now
+	csr.statusReporter.UpdateScaleDownCandidates(ctx, nodes, now)
 }
 
 // GetStatus returns ClusterAutoscalerStatus with the current cluster autoscaler status.
 func (csr *ClusterStateRegistry) GetStatus(ctx context.Context, now time.Time) *api.ClusterAutoscalerStatus {
-	obs := csr.latestObservation()
-	result := &api.ClusterAutoscalerStatus{
-		AutoscalerStatus: api.ClusterAutoscalerRunning,
-		NodeGroups:       make([]api.NodeGroupStatus, 0),
-	}
-	nodeGroupsLastStatus := make(map[string]api.NodeGroupStatus)
-	for _, nodeGroup := range csr.lastStatus.NodeGroups {
-		nodeGroupsLastStatus[nodeGroup.Name] = nodeGroup
-	}
-	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
-		nodeGroupStatus := api.NodeGroupStatus{
-			Name: nodeGroup.Id(),
-		}
-		var readiness Readiness
-		var targetSize int
-		if obs != nil {
-			readiness = obs.PerNodeGroupReadiness[nodeGroup.Id()]
-			targetSize = obs.TargetSizes[nodeGroup.Id()]
-		}
-
-		nodeGroupLastStatus := nodeGroupsLastStatus[nodeGroup.Id()]
-
-		// Health.
-		nodeGroupStatus.Health = buildHealthStatusNodeGroup(
-			csr.healthEvaluator.IsNodeGroupHealthy(ctx, obs, nodeGroup.Id()), readiness, targetSize, nodeGroup.MinSize(ctx), nodeGroup.MaxSize(ctx), nodeGroupLastStatus.Health)
-
-		// Scale up.
-		nodeGroupStatus.ScaleUp = csr.buildScaleUpStatusNodeGroup(ctx, obs, nodeGroup,
-			readiness, now, nodeGroupLastStatus.ScaleUp)
-
-		// Scale down.
-		nodeGroupStatus.ScaleDown = buildScaleDownStatusNodeGroup(
-			csr.candidatesForScaleDown[nodeGroup.Id()], csr.lastScaleDownUpdateTime, nodeGroupLastStatus.ScaleDown)
-
-		result.NodeGroups = append(result.NodeGroups, nodeGroupStatus)
-	}
-	var totalReadiness Readiness
-	if obs != nil {
-		totalReadiness = obs.TotalReadiness
-	}
-	result.ClusterWide.Health =
-		buildHealthStatusClusterwide(csr.healthEvaluator.IsClusterHealthy(obs), totalReadiness, csr.lastStatus.ClusterWide.Health)
-	result.ClusterWide.ScaleUp =
-		buildScaleUpStatusClusterwide(result.NodeGroups, totalReadiness, csr.lastStatus.ClusterWide.ScaleUp)
-	result.ClusterWide.ScaleDown =
-		buildScaleDownStatusClusterwide(csr.candidatesForScaleDown, csr.lastScaleDownUpdateTime, csr.lastStatus.ClusterWide.ScaleDown)
-
-	csr.lastStatus = result
-	return result
+	return csr.statusReporter.BuildStatus(ctx, csr.latestObservation(), now)
 }
 
 // GetClusterReadiness returns current readiness stats of cluster
@@ -482,154 +414,6 @@ func (csr *ClusterStateRegistry) GetClusterReadiness() Readiness {
 		return Readiness{}
 	}
 	return obs.TotalReadiness
-}
-
-func buildNodeCount(readiness Readiness) api.NodeCount {
-	return api.NodeCount{
-		Registered: api.RegisteredNodeCount{
-			Total:        len(readiness.Registered),
-			Ready:        len(readiness.Ready),
-			NotStarted:   len(readiness.NotStarted),
-			Suspended:    len(readiness.Suspended),
-			BeingDeleted: len(readiness.Deleted),
-			Unready: api.RegisteredUnreadyNodeCount{
-				Total:           len(readiness.Unready),
-				ResourceUnready: len(readiness.ResourceUnready),
-			},
-		},
-		LongUnregistered: len(readiness.LongUnregistered),
-		Unregistered:     len(readiness.Unregistered),
-	}
-}
-
-func buildHealthStatusNodeGroup(isHealthy bool, readiness Readiness, targetSize, minSize, maxSize int, lastStatus api.NodeGroupHealthCondition) api.NodeGroupHealthCondition {
-	condition := api.NodeGroupHealthCondition{
-		NodeCounts:          buildNodeCount(readiness),
-		CloudProviderTarget: targetSize,
-		MinSize:             minSize,
-		MaxSize:             maxSize,
-		LastProbeTime:       metav1.Time{Time: readiness.Time},
-	}
-	if isHealthy {
-		condition.Status = api.ClusterAutoscalerHealthy
-	} else {
-		condition.Status = api.ClusterAutoscalerUnhealthy
-	}
-	if condition.Status == lastStatus.Status {
-		condition.LastTransitionTime = lastStatus.LastTransitionTime
-	} else {
-		condition.LastTransitionTime = condition.LastProbeTime
-	}
-	return condition
-}
-
-func (csr *ClusterStateRegistry) buildScaleUpStatusNodeGroup(ctx context.Context, obs *observer.Observation, nodeGroup cloudprovider.NodeGroup, readiness Readiness, now time.Time, lastStatus api.NodeGroupScaleUpCondition) api.NodeGroupScaleUpCondition {
-	isScaleUpInProgress := csr.scaleUpTracker.IsScalingUp(ctx, obs, nodeGroup.Id())
-	scaleUpSafety := csr.healthEvaluator.NodeGroupScaleUpSafety(ctx, obs, nodeGroup, now)
-	condition := api.NodeGroupScaleUpCondition{
-		LastProbeTime: metav1.Time{Time: readiness.Time},
-	}
-	if isScaleUpInProgress {
-		condition.Status = api.ClusterAutoscalerInProgress
-	} else if !scaleUpSafety.Healthy {
-		condition.Status = api.ClusterAutoscalerUnhealthy
-	} else if !scaleUpSafety.SafeToScale {
-		condition.Status = api.ClusterAutoscalerBackoff
-		condition.BackoffInfo = api.BackoffInfo{
-			ErrorCode:    scaleUpSafety.BackoffStatus.ErrorInfo.ErrorCode,
-			ErrorMessage: truncateIfExceedMaxLength(scaleUpSafety.BackoffStatus.ErrorInfo.ErrorMessage, maxErrorMessageSize),
-		}
-	} else {
-		condition.Status = api.ClusterAutoscalerNoActivity
-	}
-	if condition.Status == lastStatus.Status {
-		condition.LastTransitionTime = lastStatus.LastTransitionTime
-	} else {
-		condition.LastTransitionTime = condition.LastProbeTime
-	}
-	return condition
-}
-
-func buildScaleDownStatusNodeGroup(candidates []string, lastProbed time.Time, lastStatus api.ScaleDownCondition) api.ScaleDownCondition {
-	condition := api.ScaleDownCondition{
-		Candidates:    len(candidates),
-		LastProbeTime: metav1.Time{Time: lastProbed},
-	}
-	if len(candidates) > 0 {
-		condition.Status = api.ClusterAutoscalerCandidatesPresent
-	} else {
-		condition.Status = api.ClusterAutoscalerNoCandidates
-	}
-	if condition.Status == lastStatus.Status {
-		condition.LastTransitionTime = lastStatus.LastTransitionTime
-	} else {
-		condition.LastTransitionTime = condition.LastProbeTime
-	}
-	return condition
-}
-
-func buildHealthStatusClusterwide(isHealthy bool, readiness Readiness, lastStatus api.ClusterHealthCondition) api.ClusterHealthCondition {
-	condition := api.ClusterHealthCondition{
-		NodeCounts:    buildNodeCount(readiness),
-		LastProbeTime: metav1.Time{Time: readiness.Time},
-	}
-	if isHealthy {
-		condition.Status = api.ClusterAutoscalerHealthy
-	} else {
-		condition.Status = api.ClusterAutoscalerUnhealthy
-	}
-	if condition.Status == lastStatus.Status {
-		condition.LastTransitionTime = lastStatus.LastTransitionTime
-	} else {
-		condition.LastTransitionTime = condition.LastProbeTime
-	}
-	return condition
-}
-
-func buildScaleUpStatusClusterwide(nodeGroupsStatuses []api.NodeGroupStatus, readiness Readiness, lastStatus api.ClusterScaleUpCondition) api.ClusterScaleUpCondition {
-	isScaleUpInProgress := false
-	for _, nodeGroupStatus := range nodeGroupsStatuses {
-		if nodeGroupStatus.ScaleUp.Status == api.ClusterAutoscalerInProgress {
-			isScaleUpInProgress = true
-			break
-		}
-	}
-	condition := api.ClusterScaleUpCondition{
-		LastProbeTime: metav1.Time{Time: readiness.Time},
-	}
-	if isScaleUpInProgress {
-		condition.Status = api.ClusterAutoscalerInProgress
-	} else {
-		condition.Status = api.ClusterAutoscalerNoActivity
-	}
-	if condition.Status == lastStatus.Status {
-		condition.LastTransitionTime = lastStatus.LastTransitionTime
-	} else {
-		condition.LastTransitionTime = condition.LastProbeTime
-	}
-	return condition
-}
-
-func buildScaleDownStatusClusterwide(candidates map[string][]string, lastProbed time.Time, lastStatus api.ScaleDownCondition) api.ScaleDownCondition {
-	totalCandidates := 0
-	for _, val := range candidates {
-		totalCandidates += len(val)
-	}
-	condition := api.ScaleDownCondition{
-		Candidates:    totalCandidates,
-		LastProbeTime: metav1.Time{Time: lastProbed},
-	}
-	if totalCandidates > 0 {
-		condition.Status = api.ClusterAutoscalerCandidatesPresent
-	} else {
-		condition.Status = api.ClusterAutoscalerNoCandidates
-	}
-	if condition.Status == lastStatus.Status {
-		condition.LastTransitionTime = lastStatus.LastTransitionTime
-	} else {
-		condition.LastTransitionTime = condition.LastProbeTime
-	}
-	return condition
 }
 
 // GetIncorrectNodeGroupSize gets IncorrectNodeGroupSizeInformation for the given node group.
@@ -645,18 +429,6 @@ func (csr *ClusterStateRegistry) GetIncorrectNodeGroupSize(nodeGroupName string)
 // that are already registered in the cluster.
 func (csr *ClusterStateRegistry) GetUpcomingNodes(ctx context.Context) (upcomingCounts map[string]int, registeredNodeNames map[string][]string) {
 	return csr.upcomingInjector.UpcomingNodes(ctx, csr.latestObservation(), time.Now())
-}
-
-// getRunningNodeGroups returns running node groups, filters out upcoming ones.
-func (csr *ClusterStateRegistry) getRunningNodeGroups(ctx context.Context) []cloudprovider.NodeGroup {
-	nodeGroups := csr.cloudProvider.NodeGroups(ctx)
-	result := make([]cloudprovider.NodeGroup, 0, len(nodeGroups))
-	for _, nodeGroup := range nodeGroups {
-		if !csr.asyncNodeGroupStateChecker.IsUpcoming(nodeGroup) {
-			result = append(result, nodeGroup)
-		}
-	}
-	return result
 }
 
 // GetAutoscaledNodesCount calculates and returns the actual and the target number of nodes
@@ -697,15 +469,4 @@ func (csr *ClusterStateRegistry) GetPerNodeGroupReadiness() map[string]Readiness
 		return map[string]Readiness{}
 	}
 	return obs.PerNodeGroupReadiness
-}
-
-func truncateIfExceedMaxLength(s string, maxLength int) string {
-	if len(s) <= maxLength {
-		return s
-	}
-	untrancatedLen := maxLength - len(messageTrancated)
-	if untrancatedLen < 0 {
-		return s[:maxLength]
-	}
-	return s[:untrancatedLen] + messageTrancated
 }
