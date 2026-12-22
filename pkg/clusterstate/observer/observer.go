@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	klog "k8s.io/klog/v2"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -48,6 +50,8 @@ func WithAsyncNodeGroupStateChecker(checker asyncnodegroups.AsyncNodeGroupStateC
 type ClusterObserver struct {
 	cloudProvider cloudprovider.CloudProvider
 	asyncChecker  asyncnodegroups.AsyncNodeGroupStateChecker
+
+	generation atomic.Uint64
 }
 
 // New creates a new ClusterObserver for the given cloudProvider and options.
@@ -67,24 +71,35 @@ func New(cloudProvider cloudprovider.CloudProvider, opts ...Option) *ClusterObse
 	}
 }
 
+// Generation returns the monotonically increasing generation of the most recently
+// started observation, or 0 if no observation has started yet.
+func (o *ClusterObserver) Generation() uint64 {
+	return o.generation.Load()
+}
+
 // RefreshTargetSizes refreshes node group membership and target sizes from the cloud provider
 // without holding any lock and returns a new immutable Observation.
 // Even if some or all TargetSize calls fail, the partial Observation is returned alongside the
 // joined error.
 func (o *ClusterObserver) RefreshTargetSizes(ctx context.Context) (*Observation, error) {
 	logger := klog.FromContext(ctx)
+	gen := o.generation.Add(1)
 	all := o.cloudProvider.NodeGroups(ctx)
 	obs := &Observation{
-		RunningNodeGroups:  make([]cloudprovider.NodeGroup, 0, len(all)),
-		TargetSizes:        make(map[string]int, len(all)),
-		RunningTargetSizes: make(map[string]int, len(all)),
+		Generation:           gen,
+		RunningNodeGroups:    make([]cloudprovider.NodeGroup, 0, len(all)),
+		UpcomingNodeGroupIDs: sets.New[string](),
+		TargetSizes:          make(map[string]int, len(all)),
+		RunningTargetSizes:   make(map[string]int, len(all)),
 	}
 	var targetSizeErrs []error
 
 	for _, ng := range all {
 		id := ng.Id()
 		isUpcoming := o.asyncChecker.IsUpcoming(ng)
-		if !isUpcoming {
+		if isUpcoming {
+			obs.UpcomingNodeGroupIDs.Insert(id)
+		} else {
 			obs.RunningNodeGroups = append(obs.RunningNodeGroups, ng)
 		}
 

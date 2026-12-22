@@ -24,6 +24,7 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 )
@@ -87,9 +88,17 @@ type UnregisteredNode struct {
 // Observation is an immutable snapshot of cluster and cloud provider state captured by ClusterObserver.
 // Callers must treat all maps, slices, and pointed-to objects inside Observation as read-only.
 type Observation struct {
+	// Generation is a monotonically increasing counter assigned when this observation started
+	// (before querying the cloud provider). Consumers can compare it with state mutations
+	// recorded via ClusterObserver.Generation() to detect changes that happened concurrently
+	// after this observation began.
+	Generation uint64
 	// RunningNodeGroups contains non-upcoming node groups returned by the cloud provider,
 	// including groups whose TargetSize call failed.
 	RunningNodeGroups []cloudprovider.NodeGroup
+	// UpcomingNodeGroupIDs contains IDs of async upcoming node groups returned by the cloud provider,
+	// including groups whose TargetSize call failed.
+	UpcomingNodeGroupIDs sets.Set[string]
 	// TargetSizes maps all observed node group IDs (running and upcoming) to their target size.
 	// Node groups whose TargetSize call failed are omitted.
 	TargetSizes map[string]int

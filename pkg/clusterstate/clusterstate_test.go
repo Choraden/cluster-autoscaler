@@ -3024,3 +3024,139 @@ func TestUpdateReadinessStatsMaxNodeStartupTimeUsesFlagDefaultWithoutLeak(t *tes
 	assert.Equal(t, []string{"unmanaged-node", "ng-err-node"}, total.NotStarted)
 	assert.Equal(t, []string{"ng-short-node"}, total.Unready)
 }
+
+func TestUpdateNodesPreservesConcurrentAsyncScaleUpRequest(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+
+	existingNode := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(existingNode, true, now.Add(-time.Minute))
+
+	var csr *ClusterStateRegistry
+	injected := false
+
+	// Build a second test provider solely to obtain a real TestNodeGroup handle for ng-new
+	// without re-entering provider's mutex inside the HasInstance callback.
+	tmpProvider := testprovider.NewTestCloudProviderBuilder().Build()
+	tmpProvider.AddNodeGroup("ng-new", 0, 10, 3)
+	ngNew := tmpProvider.GetNodeGroup("ng-new")
+
+	// HasInstance runs unlocked inside getCloudProviderDeletedNodes, after RefreshTargetSizes
+	// has captured the observation and before updateClusterStateRegistry acquires csr.Lock().
+	provider := testprovider.NewTestCloudProviderBuilder().
+		WithHasInstance(func(string) (bool, error) {
+			if !injected {
+				injected = true
+				csr.RegisterScaleUp(ctx, ngNew, 3, now)
+			}
+			return true, nil
+		}).
+		Build()
+	provider.AddNodeGroup("ng1", 0, 10, 1)
+	provider.AddNode("ng1", existingNode)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	csr = newTestClusterStateRegistry(provider, fakeLogRecorder)
+
+	// Pass 1: ng-new is created and registered concurrently after RefreshTargetSizes started.
+	err := csr.UpdateNodes(ctx, []*apiv1.Node{existingNode}, now)
+	assert.NoError(t, err)
+	assert.Contains(t, csr.scaleUpRequests, "ng-new", "concurrently registered async scale-up request must not be deleted")
+	assert.True(t, csr.IsNodeGroupScalingUp(ctx, "ng-new"))
+	assert.NotContains(t, csr.acceptableRanges, "ng-new", "must not synthesize a zero-target acceptableRange")
+
+	// Pass 2: ng-new is now visible in the cloud provider with target size 3 and 0 ready nodes.
+	provider.InsertNodeGroup(ngNew)
+	err = csr.UpdateNodes(ctx, []*apiv1.Node{existingNode}, now.Add(10*time.Second))
+	assert.NoError(t, err)
+	assert.Contains(t, csr.scaleUpRequests, "ng-new")
+	assert.Equal(t, 3, csr.acceptableRanges["ng-new"].currentTarget)
+	upcoming, _ := csr.GetUpcomingNodes(ctx)
+	assert.Equal(t, 3, upcoming["ng-new"])
+
+	// Pass 3: all 3 nodes become ready; the request is now cleaned up.
+	nodes := []*apiv1.Node{existingNode}
+	for i := 1; i <= 3; i++ {
+		n := BuildTestNode(fmt.Sprintf("ng-new-%d", i), 1000, 1000)
+		SetNodeReadyState(n, true, now.Add(20*time.Second))
+		provider.AddNode("ng-new", n)
+		nodes = append(nodes, n)
+	}
+	err = csr.UpdateNodes(ctx, nodes, now.Add(30*time.Second))
+	assert.NoError(t, err)
+	assert.NotContains(t, csr.scaleUpRequests, "ng-new")
+}
+
+func TestUpdateNodesPreservesScaleUpRequestWhenUpcomingFlipsMidUpdate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+
+	existingNode := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(existingNode, true, now.Add(-time.Minute))
+
+	checker := &asyncnodegroups.MockAsyncNodeGroupStateChecker{
+		IsUpcomingNodeGroup: map[string]bool{"ng-async": true},
+	}
+	flipped := false
+
+	provider := testprovider.NewTestCloudProviderBuilder().
+		WithHasInstance(func(string) (bool, error) {
+			if !flipped {
+				flipped = true
+				checker.IsUpcomingNodeGroup["ng-async"] = false
+			}
+			return true, nil
+		}).
+		Build()
+	provider.AddNodeGroup("ng1", 0, 10, 1)
+	provider.AddNode("ng1", existingNode)
+	provider.AddUpcomingNodeGroup("ng-async", 0, 10, 2)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	csr := NewClusterStateRegistry(
+		provider,
+		fakeLogRecorder,
+		newBackoff(),
+		nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}),
+		&emptyTemplateNodeInfoRegistry{},
+		WithConfig(ClusterStateRegistryConfig{MaxTotalUnreadyPercentage: 10, OkTotalUnreadyCount: 1}),
+		WithAsyncNodeGroupStateChecker(checker),
+	)
+
+	// Request registered before UpdateNodes while ng-async is still upcoming.
+	csr.RegisterScaleUp(ctx, provider.GetNodeGroup("ng-async"), 2, now)
+
+	// Pass 1: ng-async was upcoming in obs, then flipped to running before csr.Lock().
+	err := csr.UpdateNodes(ctx, []*apiv1.Node{existingNode}, now)
+	assert.NoError(t, err)
+	assert.Contains(t, csr.scaleUpRequests, "ng-async", "scale-up request must not be deleted on mid-update upcoming->running flip")
+
+	// Pass 2: ng-async is now observed as running with target size 2.
+	err = csr.UpdateNodes(ctx, []*apiv1.Node{existingNode}, now.Add(10*time.Second))
+	assert.NoError(t, err)
+	assert.Contains(t, csr.scaleUpRequests, "ng-async")
+	assert.Equal(t, 2, csr.acceptableRanges["ng-async"].currentTarget)
+}
+
+func TestUpdateNodesCleansUpScaleUpRequestForDeletedNodeGroup(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng-live", 0, 10, 1)
+	provider.AddNodeGroup("ng-deleted", 0, 10, 2)
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	csr := newTestClusterStateRegistry(provider, fakeLogRecorder)
+
+	// Register request before UpdateNodes, then delete the node group from the provider.
+	csr.RegisterScaleUp(ctx, provider.GetNodeGroup("ng-deleted"), 2, now)
+	provider.DeleteNodeGroup("ng-deleted")
+
+	err := csr.UpdateNodes(ctx, nil, now.Add(10*time.Second))
+	assert.NoError(t, err)
+	assert.NotContains(t, csr.scaleUpRequests, "ng-deleted", "stale request for a deleted node group should still be cleaned up")
+}

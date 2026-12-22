@@ -69,6 +69,11 @@ type ScaleUpRequest struct {
 	ExpectedAddTime time.Time
 	// How much the node group is increased.
 	Increase int
+
+	// observationGen is the observer generation when this request was registered or extended.
+	// Observations with Generation <= observationGen started before this request completed
+	// and must not treat the request as fulfilled.
+	observationGen uint64
 }
 
 // ScaleDownRequest contains information about the requested node deletion.
@@ -302,6 +307,7 @@ func (csr *ClusterStateRegistry) registerOrUpdateScaleUpNoLock(ctx context.Conte
 		return
 	}
 
+	obsGen := csr.observer.Generation()
 	scaleUpRequest, found := csr.scaleUpRequests[nodeGroup.Id()]
 	if !found && delta > 0 {
 		scaleUpRequest = &ScaleUpRequest{
@@ -310,6 +316,7 @@ func (csr *ClusterStateRegistry) registerOrUpdateScaleUpNoLock(ctx context.Conte
 			Time:                     currentTime,
 			ExpectedAddTime:          currentTime.Add(maxNodeProvisionTime),
 			IgnoreUnregisteredBefore: currentTime.Add(-maxNodeProvisionTime),
+			observationGen:           obsGen,
 		}
 		csr.scaleUpRequests[nodeGroup.Id()] = scaleUpRequest
 		return
@@ -332,6 +339,7 @@ func (csr *ClusterStateRegistry) registerOrUpdateScaleUpNoLock(ctx context.Conte
 		// if we are actually adding new nodes shift Time and ExpectedAddTime
 		scaleUpRequest.Time = currentTime
 		scaleUpRequest.ExpectedAddTime = currentTime.Add(maxNodeProvisionTime)
+		scaleUpRequest.observationGen = obsGen
 	}
 }
 
@@ -347,14 +355,17 @@ type failedScaleUp struct {
 }
 
 // To be executed under a lock.
-func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, currentTime time.Time) []failedScaleUp {
+func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, currentTime time.Time, obs *observer.Observation) []failedScaleUp {
 	// clean up stale backoff info
 	logger := klog.FromContext(ctx)
 	csr.backoff.RemoveStaleBackoffData(currentTime)
 	var failedScaleUps []failedScaleUp
 
 	for nodeGroupName, scaleUpRequest := range csr.scaleUpRequests {
-		if csr.asyncNodeGroupStateChecker.IsUpcoming(scaleUpRequest.NodeGroup) {
+		if obs.UpcomingNodeGroupIDs.Has(nodeGroupName) || csr.asyncNodeGroupStateChecker.IsUpcoming(scaleUpRequest.NodeGroup) {
+			continue
+		}
+		if obs.Generation > 0 && scaleUpRequest.observationGen >= obs.Generation {
 			continue
 		}
 		if !csr.areThereUpcomingNodesInNodeGroup(ctx, nodeGroupName, scaleUpRequest.IgnoreUnregisteredBefore) {
@@ -489,10 +500,10 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 	csr.updateCloudProviderDeletedNodes(cloudProviderNodesRemoved)
 	csr.updateReadinessStats(ctx, currentTime)
 
-	// update acceptable ranges based on requests from last loop and clusterObservation
+	// update acceptable ranges based on requests from last loop and obs
 	// updateScaleRequests relies on acceptableRanges being up to date
 	csr.updateAcceptableRanges(obs)
-	failedScaleUps := csr.updateScaleRequests(ctx, currentTime)
+	failedScaleUps := csr.updateScaleRequests(ctx, currentTime, obs)
 	failedScaleUps = append(failedScaleUps, csr.handleInstanceCreationErrors(ctx, currentTime, obs)...)
 	//  recalculate acceptable ranges after removing timed out requests
 	csr.updateAcceptableRanges(obs)
@@ -713,7 +724,13 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(obs *observer.Observatio
 		if unknownTargetSizes[nodeGroupName] {
 			continue
 		}
-		accRange := result[nodeGroupName]
+		accRange, found := result[nodeGroupName]
+		if !found {
+			if obs.Generation > 0 && scaleUpRequest.observationGen >= obs.Generation {
+				unknownTargetSizes[nodeGroupName] = true
+			}
+			continue
+		}
 		accRange.minNodes -= scaleUpRequest.Increase
 		result[nodeGroupName] = accRange
 	}
