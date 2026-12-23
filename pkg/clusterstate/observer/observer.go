@@ -42,22 +42,35 @@ func WithAsyncNodeGroupStateChecker(checker asyncnodegroups.AsyncNodeGroupStateC
 	}
 }
 
-// ClusterObserver produces immutable Observation snapshots of cluster and cloud provider state.
-// All cloud provider RPCs run without holding any lock.
+// ObserveOption configures a single Observe call.
+type ObserveOption func(*observeOptions)
+
+type observeOptions struct {
+	invalidateGroupIDs []string
+}
+
+// WithInvalidateCacheForGroups invalidates cached node instances for the given
+// running node group IDs before fetching instances in Observe.
+func WithInvalidateCacheForGroups(groupIDs ...string) ObserveOption {
+	return func(opts *observeOptions) {
+		opts.invalidateGroupIDs = append(opts.invalidateGroupIDs, groupIDs...)
+	}
+}
+
+// ClusterObserver produces immutable Observation snapshots of cloud provider state.
+// Every call produces a fresh Observation with a monotonically increasing Sequence
+// number, and all cloud provider RPCs run without holding any lock.
 type ClusterObserver struct {
 	cloudProvider  cloudprovider.CloudProvider
 	asyncChecker   asyncnodegroups.AsyncNodeGroupStateChecker
 	instancesCache *utils.CloudProviderNodeInstancesCache
 
+	seq atomic.Uint64
+
 	lifecycleMu sync.Mutex
 	started     bool
 	stopped     bool
 	interrupt   chan struct{}
-
-	historyMu    sync.Mutex
-	nextSeq      uint64
-	publishedSeq uint64
-	latest       atomic.Pointer[Observation]
 }
 
 // New creates a new ClusterObserver for the given cloudProvider and options.
@@ -111,61 +124,82 @@ func (o *ClusterObserver) InvalidateNodeInstancesCacheEntry(ctx context.Context,
 	o.instancesCache.InvalidateCacheEntry(ctx, nodeGroup)
 }
 
-// Latest returns the most recently published Observation, or nil if no observation
-// has been published yet. Safe to call lock-free from any goroutine.
-func (o *ClusterObserver) Latest() *Observation {
-	return o.latest.Load()
-}
-
-func (o *ClusterObserver) reserveSeq() uint64 {
-	o.historyMu.Lock()
-	defer o.historyMu.Unlock()
-	o.nextSeq++
-	return o.nextSeq
-}
-
-// publishUpdate applies update onto a shallow copy of the latest published Observation
-// and stores the resulting immutable snapshot. If a newer sequence has already been
-// published, Latest() is left unchanged and the already-published Observation is returned.
-func (o *ClusterObserver) publishUpdate(seq uint64, update func(*Observation)) *Observation {
-	o.historyMu.Lock()
-	defer o.historyMu.Unlock()
-	prev := o.latest.Load()
-	if seq < o.publishedSeq && prev != nil {
-		return prev
-	}
-	var next Observation
-	if prev != nil {
-		next = *prev
-	}
-	update(&next)
-	o.publishedSeq = seq
-	o.latest.Store(&next)
-	return &next
-}
-
 // RefreshTargetSizes fetches node group membership and target sizes from the cloud provider
-// without holding any lock and returns a new immutable Observation.
-// If TargetSize() fails for a node group, that group is skipped so healthy groups can
-// still be autoscaled. Even if some or all TargetSize calls fail, the partial Observation
-// is returned alongside the joined error; if all TargetSize calls fail, Latest() is left
-// unchanged.
-// If a newer observation was already published before this call completes, Latest() is
-// not overwritten and the already-published Observation is returned.
+// without holding any lock and returns a fresh immutable Observation.
+// If TargetSize() fails for a node group, that group is omitted from TargetSizes so healthy
+// groups can still be autoscaled, and the joined errors are returned alongside the Observation.
+// AutoprovisionedNodeGroupIDs and Instances are not collected and remain nil.
 func (o *ClusterObserver) RefreshTargetSizes(ctx context.Context) (*Observation, error) {
+	seq := o.seq.Add(1)
+	runningNodeGroups, upcomingNodeGroupIDs, targetSizes, errs := o.collectNodeGroupsAndTargetSizes(ctx)
+	return &Observation{
+		Sequence:             seq,
+		RunningNodeGroups:    runningNodeGroups,
+		UpcomingNodeGroupIDs: upcomingNodeGroupIDs,
+		TargetSizes:          targetSizes,
+	}, errors.Join(errs...)
+}
+
+// Observe fetches node group membership, target sizes, autoprovisioned status, and
+// cloud provider node instances without holding any lock and returns a fresh immutable Observation.
+// If some calls fail, all successfully collected data is still populated on the returned Observation
+// alongside the joined errors.
+func (o *ClusterObserver) Observe(ctx context.Context, opts ...ObserveOption) (*Observation, error) {
+	seq := o.seq.Add(1)
+	var cfg observeOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	runningNodeGroups, upcomingNodeGroupIDs, targetSizes, errs := o.collectNodeGroupsAndTargetSizes(ctx)
+
+	autoprovisionedNodeGroupIDs := sets.New[string]()
+	for _, ng := range runningNodeGroups {
+		if ng.Autoprovisioned(ctx) {
+			autoprovisionedNodeGroupIDs.Insert(ng.Id())
+		}
+	}
+
+	if len(cfg.invalidateGroupIDs) > 0 {
+		invalidateSet := sets.New(cfg.invalidateGroupIDs...)
+		for _, ng := range runningNodeGroups {
+			if invalidateSet.Has(ng.Id()) {
+				o.instancesCache.InvalidateCacheEntry(ctx, ng)
+			}
+		}
+	}
+
+	var instances map[string][]cloudprovider.Instance
+	rawInstances, err := o.instancesCache.GetCloudProviderNodeInstancesForGroups(ctx, runningNodeGroups)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("cloud provider node instances: %w", err))
+	} else {
+		instances = cloneInstances(rawInstances)
+	}
+
+	return &Observation{
+		Sequence:                    seq,
+		RunningNodeGroups:           runningNodeGroups,
+		UpcomingNodeGroupIDs:        upcomingNodeGroupIDs,
+		TargetSizes:                 targetSizes,
+		AutoprovisionedNodeGroupIDs: autoprovisionedNodeGroupIDs,
+		Instances:                   instances,
+	}, errors.Join(errs...)
+}
+
+func (o *ClusterObserver) collectNodeGroupsAndTargetSizes(ctx context.Context) ([]cloudprovider.NodeGroup, sets.Set[string], map[string]int, []error) {
 	logger := klog.FromContext(ctx)
-	seq := o.reserveSeq()
 	all := o.cloudProvider.NodeGroups(ctx)
 	runningNodeGroups := make([]cloudprovider.NodeGroup, 0, len(all))
 	upcomingNodeGroupIDs := sets.New[string]()
 	targetSizes := make(map[string]int, len(all))
-	runningTargetSizes := make(map[string]int, len(all))
 	var errs []error
 
 	for _, ng := range all {
 		id := ng.Id()
-		isUpcoming := o.asyncChecker.IsUpcoming(ng)
-		if isUpcoming {
+		if o.asyncChecker.IsUpcoming(ng) {
 			upcomingNodeGroupIDs.Insert(id)
 		} else {
 			runningNodeGroups = append(runningNodeGroups, ng)
@@ -178,26 +212,31 @@ func (o *ClusterObserver) RefreshTargetSizes(ctx context.Context) (*Observation,
 			continue
 		}
 		targetSizes[id] = size
-		if !isUpcoming {
-			runningTargetSizes[id] = size
+	}
+
+	return runningNodeGroups, upcomingNodeGroupIDs, targetSizes, errs
+}
+
+func cloneInstances(src map[string][]cloudprovider.Instance) map[string][]cloudprovider.Instance {
+	dst := make(map[string][]cloudprovider.Instance, len(src))
+	for ngID, insts := range src {
+		if insts == nil {
+			dst[ngID] = nil
+			continue
 		}
+		copied := make([]cloudprovider.Instance, len(insts))
+		for i, inst := range insts {
+			if inst.Status != nil {
+				statusCopy := *inst.Status
+				if inst.Status.ErrorInfo != nil {
+					errInfoCopy := *inst.Status.ErrorInfo
+					statusCopy.ErrorInfo = &errInfoCopy
+				}
+				inst.Status = &statusCopy
+			}
+			copied[i] = inst
+		}
+		dst[ngID] = copied
 	}
-
-	if len(all) > 0 && len(targetSizes) == 0 && len(errs) > 0 {
-		return &Observation{
-			RunningNodeGroups:    runningNodeGroups,
-			UpcomingNodeGroupIDs: upcomingNodeGroupIDs,
-			TargetSizes:          targetSizes,
-			RunningTargetSizes:   runningTargetSizes,
-		}, errors.Join(errs...)
-	}
-
-	obs := o.publishUpdate(seq, func(obs *Observation) {
-		obs.RunningNodeGroups = runningNodeGroups
-		obs.UpcomingNodeGroupIDs = upcomingNodeGroupIDs
-		obs.TargetSizes = targetSizes
-		obs.RunningTargetSizes = runningTargetSizes
-	})
-
-	return obs, errors.Join(errs...)
+	return dst
 }
